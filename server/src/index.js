@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -8,6 +9,13 @@ import jwt from 'jsonwebtoken';
 import db from './db.js';
 import { auth, optionalAuth } from './middleware.js';
 import {
+  deleteFromCloudinary,
+  isCloudinaryConfigured,
+  isOwnedCloudinaryPublicId,
+  uploadBufferToCloudinary
+} from './cloudinary.js';
+import { parseMultipart } from './multipart.js';
+import {
   LISTING_STATUSES,
   MAX_IMAGES_PER_LISTING,
   canTransitionStatus,
@@ -15,6 +23,7 @@ import {
   isValidUuid,
   normalizeImageUrls,
   sanitizePostgrestSearch,
+  validateImageFile,
   validateListingPayload
 } from './listingHelpers.js';
 
@@ -58,12 +67,14 @@ app.get('/api/health', async (_req, res) => {
     return res.status(error ? 503 : 200).json({
       ok: !error,
       database: 'supabase',
+      cloudinary: isCloudinaryConfigured(),
       error: error?.message || null
     });
   } catch (err) {
     return res.status(503).json({
       ok: false,
       database: 'supabase',
+      cloudinary: isCloudinaryConfigured(),
       error: err?.message || 'Database health check failed'
     });
   }
@@ -380,7 +391,8 @@ app.post('/api/listings', auth, async (req, res) => {
   }
 
   const validation = validateListingPayload(rawBody, {
-    isDraft: targetStatus === 'DRAFT'
+    isDraft: targetStatus === 'DRAFT',
+    ownerUserId: req.user.id
   });
   if (!validation.ok) {
     return fail(res, validation.error, 400, { errors: validation.errors });
@@ -455,10 +467,28 @@ async function handleUpdateListing(req, res) {
   };
 
   const validation = validateListingPayload(mergedInput, {
-    isDraft: nextStatus === 'DRAFT' || nextStatus === 'HIDDEN'
+    isDraft: nextStatus === 'DRAFT' || nextStatus === 'HIDDEN',
+    ownerUserId: req.user.id
   });
   if (!validation.ok) {
     return fail(res, validation.error, 400, { errors: validation.errors });
+  }
+
+  // Track any owned Cloudinary images removed during update for best-effort cleanup
+  const removedPublicIds = [];
+  if (validation.data.images !== undefined && Array.isArray(existing.images)) {
+    const keptIds = new Set(
+      validation.data.images.map(img => img.public_id).filter(Boolean)
+    );
+    for (const oldImg of existing.images) {
+      if (
+        oldImg?.public_id &&
+        isOwnedCloudinaryPublicId(oldImg.public_id, req.user.id) &&
+        !keptIds.has(oldImg.public_id)
+      ) {
+        removedPublicIds.push(oldImg.public_id);
+      }
+    }
   }
 
   const updates = {
@@ -476,6 +506,10 @@ async function handleUpdateListing(req, res) {
   if (updateError) {
     console.error('UPDATE /api/listings/:id error:', updateError);
     return fail(res, 'Không thể cập nhật tin đăng.');
+  }
+
+  if (removedPublicIds.length > 0) {
+    Promise.allSettled(removedPublicIds.map(pid => deleteFromCloudinary(pid))).catch(() => {});
   }
 
   const [formatted] = formatListingsResponse([updated], {
@@ -559,7 +593,7 @@ app.delete('/api/listings/:id', auth, async (req, res) => {
 
   const { data: item, error } = await db
     .from('listings')
-    .select('id,landlord_id,user_id')
+    .select('id,landlord_id,user_id,images')
     .eq('id', id)
     .maybeSingle();
 
@@ -575,10 +609,94 @@ app.delete('/api/listings/:id', auth, async (req, res) => {
     return fail(res, 'Không thể xóa tin đăng.');
   }
 
+  // Best-effort cleanup of Cloudinary assets belonging to this user
+  const publicIds = (Array.isArray(item.images) ? item.images : [])
+    .map(img => img?.public_id)
+    .filter(pid => isOwnedCloudinaryPublicId(pid, req.user.id));
+  if (publicIds.length > 0) {
+    Promise.allSettled(publicIds.map(pid => deleteFromCloudinary(pid))).catch(() => {});
+  }
+
   return res.json({ ok: true });
 });
 
-// ==================== LISTING IMAGES (URL-BASED) ====================
+// Helper: validate & upload multipart files to Cloudinary
+async function handleCloudinaryFilesUpload(req, { subfolder, maxAllowed = MAX_IMAGES_PER_LISTING }) {
+  if (!isCloudinaryConfigured()) {
+    throw Object.assign(
+      new Error(
+        'Chưa cấu hình Cloudinary trên server. Hãy thêm CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET vào server/.env.'
+      ),
+      { status: 503 }
+    );
+  }
+
+  const parsed = await parseMultipart(req, { maxFiles: MAX_IMAGES_PER_LISTING });
+  const uploadedFiles = parsed.files.filter(f => f.size > 0);
+  if (uploadedFiles.length === 0) {
+    throw Object.assign(new Error('Vui lòng chọn ít nhất một tệp hình ảnh hợp lệ.'), { status: 400 });
+  }
+  if (uploadedFiles.length > maxAllowed) {
+    throw Object.assign(
+      new Error(`Chỉ có thể tải thêm tối đa ${maxAllowed} ảnh (giới hạn ${MAX_IMAGES_PER_LISTING} ảnh/tin).`),
+      { status: 400 }
+    );
+  }
+
+  const validated = [];
+  for (const file of uploadedFiles) {
+    const check = validateImageFile(file);
+    if (!check.ok) {
+      throw Object.assign(new Error(`${file.originalName || 'Ảnh'}: ${check.error}`), { status: 400 });
+    }
+    validated.push({ ...file, ...check });
+  }
+
+  const results = [];
+  const createdPublicIds = [];
+  for (let i = 0; i < validated.length; i += 1) {
+    const file = validated[i];
+    try {
+      const uploaded = await uploadBufferToCloudinary(file.buffer, {
+        mimeType: file.mimeType,
+        filename: file.originalName || `room-${i + 1}.${file.extension}`,
+        subfolder
+      });
+      if (uploaded.public_id) createdPublicIds.push(uploaded.public_id);
+      results.push({
+        id: crypto.randomUUID(),
+        url: uploaded.url,
+        public_id: uploaded.public_id,
+        is_cover: false,
+        name: (file.originalName || `room-${i + 1}.${file.extension}`).slice(0, 120)
+      });
+    } catch (err) {
+      // Rollback any images already uploaded in this failed batch
+      if (createdPublicIds.length > 0) {
+        Promise.allSettled(createdPublicIds.map(pid => deleteFromCloudinary(pid))).catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  return { fields: parsed.fields, images: results };
+}
+
+// ==================== DIRECT CLOUDINARY UPLOAD (STEP 4) ====================
+app.post('/api/uploads/images', auth, async (req, res) => {
+  try {
+    const { images } = await handleCloudinaryFilesUpload(req, {
+      subfolder: req.user.id,
+      maxAllowed: MAX_IMAGES_PER_LISTING
+    });
+    return res.status(201).json({ images });
+  } catch (err) {
+    console.error('POST /api/uploads/images error:', err);
+    return fail(res, err.message || 'Không thể tải ảnh lên Cloudinary.', err.status || 500);
+  }
+});
+
+// ==================== LISTING IMAGES (CLOUDINARY OR URL) ====================
 app.post('/api/listings/:id/images', auth, async (req, res) => {
   const { id } = req.params;
   if (!isValidUuid(id)) {
@@ -597,22 +715,55 @@ app.post('/api/listings/:id/images', auth, async (req, res) => {
     return fail(res, 'Bạn không có quyền cập nhật ảnh tin đăng này.', 403);
   }
 
-  const body = req.body || {};
-  let incoming = [];
-  if (Array.isArray(body.images)) {
-    incoming = body.images;
-  } else if (Array.isArray(body.urls)) {
-    incoming = body.urls.map(url => ({ url }));
-  } else if (typeof body.url === 'string' && body.url.trim()) {
-    incoming = [{ url: body.url, is_cover: Boolean(body.is_cover), name: body.name || '' }];
+  const existingImages = Array.isArray(listing.images) ? listing.images : [];
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  let merged = [];
+
+  if (contentType.includes('multipart/form-data')) {
+    const remaining = MAX_IMAGES_PER_LISTING - existingImages.length;
+    if (remaining <= 0) {
+      return fail(res, `Mỗi tin đăng chỉ được tối đa ${MAX_IMAGES_PER_LISTING} ảnh.`, 400);
+    }
+    try {
+      const { fields, images: uploadedImages } = await handleCloudinaryFilesUpload(req, {
+        subfolder: `${req.user.id}/${listing.id}`,
+        maxAllowed: remaining
+      });
+      const coverIndex =
+        fields.coverIndex !== undefined && fields.coverIndex !== '' && Number.isInteger(Number(fields.coverIndex))
+          ? Number(fields.coverIndex)
+          : -1;
+      if (coverIndex >= 0 && coverIndex < uploadedImages.length) {
+        uploadedImages[coverIndex].is_cover = true;
+        merged = [
+          ...existingImages.map(img => ({ ...img, is_cover: false })),
+          ...uploadedImages
+        ];
+      } else {
+        merged = [...existingImages, ...uploadedImages];
+      }
+    } catch (err) {
+      return fail(res, err.message || 'Không thể tải ảnh lên Cloudinary.', err.status || 400);
+    }
   } else {
-    return fail(res, 'Vui lòng gửi ít nhất một URL ảnh hợp lệ (url, urls hoặc images).', 400);
+    const body = req.body || {};
+    let incoming = [];
+    if (Array.isArray(body.images)) {
+      incoming = body.images;
+    } else if (Array.isArray(body.urls)) {
+      incoming = body.urls.map(url => ({ url }));
+    } else if (typeof body.url === 'string' && body.url.trim()) {
+      incoming = [{ url: body.url, is_cover: Boolean(body.is_cover), name: body.name || '' }];
+    } else {
+      return fail(res, 'Vui lòng tải file ảnh hoặc gửi URL ảnh hợp lệ.', 400);
+    }
+    merged = body.replace === true ? incoming : [...existingImages, ...incoming];
   }
 
-  const existingImages = Array.isArray(listing.images) ? listing.images : [];
-  const merged = body.replace === true ? incoming : [...existingImages, ...incoming];
-
-  const normalized = normalizeImageUrls(merged, { maxCount: MAX_IMAGES_PER_LISTING });
+  const normalized = normalizeImageUrls(merged, {
+    maxCount: MAX_IMAGES_PER_LISTING,
+    ownerUserId: req.user.id
+  });
   if (!normalized.ok) {
     return fail(res, normalized.error, 400);
   }
@@ -654,11 +805,12 @@ app.delete('/api/listings/:id/images/:imageId', auth, async (req, res) => {
   }
 
   const existingImages = Array.isArray(listing.images) ? listing.images : [];
-  const remaining = existingImages.filter(img => img.id !== imageId);
-  if (remaining.length === existingImages.length) {
+  const target = existingImages.find(img => img.id === imageId);
+  if (!target) {
     return fail(res, 'Không tìm thấy hình ảnh.', 404);
   }
 
+  const remaining = existingImages.filter(img => img.id !== imageId);
   if (remaining.length > 0 && !remaining.some(img => img.is_cover)) {
     remaining[0].is_cover = true;
   }
@@ -671,6 +823,10 @@ app.delete('/api/listings/:id/images/:imageId', auth, async (req, res) => {
     .single();
 
   if (updateError) return fail(res, 'Không thể cập nhật danh sách ảnh.');
+
+  if (target.public_id && isOwnedCloudinaryPublicId(target.public_id, req.user.id)) {
+    deleteFromCloudinary(target.public_id).catch(() => {});
+  }
 
   const [formatted] = formatListingsResponse([updated], {
     viewerId: req.user.id,

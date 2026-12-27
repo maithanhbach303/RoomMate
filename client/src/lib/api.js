@@ -8,8 +8,9 @@ export const setToken = token => {
 
 export async function apiCall(path, opts = {}) {
   const token = getToken();
+  const isFormData = opts.body instanceof FormData;
   const headers = {
-    'Content-Type': 'application/json',
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(opts.headers || {})
   };
@@ -23,4 +24,19 @@ export async function apiCall(path, opts = {}) {
     throw err;
   }
   return data;
+}
+
+/**
+ * Uploads selected image files through the Express backend to Cloudinary.
+ * Returns { images: [{ id, url, public_id, is_cover, name }] }.
+ */
+export async function uploadImagesToCloudinary(files) {
+  const formData = new FormData();
+  files.forEach(file => {
+    formData.append('images', file);
+  });
+  return apiCall('/uploads/images', {
+    method: 'POST',
+    body: formData
+  });
 }

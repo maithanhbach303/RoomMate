@@ -92,7 +92,21 @@ async function run() {
     process.exit(1);
   }
 
-  console.log('\n🎉 Schema Supabase đã hoàn chỉnh và sẵn sàng dùng cho RoomMate (lưu ảnh bằng URL)!');
+  // 4. Check Cloudinary config (non-blocking info)
+  const hasCloudinary = Boolean(
+    process.env.CLOUDINARY_CLOUD_NAME?.trim() &&
+      process.env.CLOUDINARY_API_KEY?.trim() &&
+      process.env.CLOUDINARY_API_SECRET?.trim()
+  );
+  if (hasCloudinary) {
+    console.log('✅ Cloudinary: đã cấu hình đủ biến môi trường.');
+  } else {
+    console.warn(
+      '⚠️ Cloudinary: chưa điền CLOUDINARY_CLOUD_NAME / CLOUDINARY_API_KEY / CLOUDINARY_API_SECRET trong server/.env (cần để upload ảnh trực tiếp).'
+    );
+  }
+
+  console.log('\n🎉 Schema Supabase đã hoàn chỉnh và sẵn sàng dùng cho RoomMate (ảnh upload Cloudinary, lưu URL trong JSONB)!');
 }
 
 run().catch(err => {

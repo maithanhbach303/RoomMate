@@ -65,6 +65,7 @@ export default function ListingForm({
 }) {
   const [step, setStep] = useState(1);
   const [errors, setErrors] = useState({});
+  const [uploadingImages, setUploadingImages] = useState(false);
 
   const update = (key, value) => {
     onChange({ ...form, [key]: value });
@@ -610,14 +611,15 @@ export default function ListingForm({
         {step === 4 && (
           <div className="space-y-6">
             <div>
-              <h2 className="text-xl font-black text-slate-900">Hình ảnh phòng trọ (URL)</h2>
+              <h2 className="text-xl font-black text-slate-900">Hình ảnh phòng trọ</h2>
               <p className="mt-1 text-sm text-slate-500">
-                Dán đường dẫn ảnh thực tế để người thuê xem trước phòng. Bạn có thể chọn 1 ảnh làm ảnh đại diện.
+                Tải ảnh lên Cloudinary để tự động lấy URL HTTPS lưu vào tin đăng, hoặc dán URL có sẵn.
               </p>
             </div>
             <ImageUploader
               images={Array.isArray(form.images) ? form.images : []}
               onChange={nextImages => update('images', nextImages)}
+              onUploadingChange={setUploadingImages}
               disabled={busy}
             />
           </div>
@@ -739,7 +741,7 @@ export default function ListingForm({
           )}
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || uploadingImages}
             onClick={handleDraftClick}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
           >
@@ -751,16 +753,16 @@ export default function ListingForm({
           {step < 6 ? (
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || uploadingImages}
               onClick={handleNext}
               className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-brand-700 disabled:opacity-50"
             >
-              Tiếp tục <ArrowRight size={16} />
+              {uploadingImages ? 'Đang tải ảnh...' : 'Tiếp tục'} <ArrowRight size={16} />
             </button>
           ) : (
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || uploadingImages}
               onClick={handlePublishClick}
               className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-6 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-brand-700 disabled:opacity-50"
             >

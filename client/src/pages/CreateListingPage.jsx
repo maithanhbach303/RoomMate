@@ -171,7 +171,8 @@ export default function CreateListingPage({
           id: img.id,
           url: img.url,
           is_cover: Boolean(img.is_cover),
-          name: img.name || ''
+          name: img.name || '',
+          ...(img.public_id ? { public_id: img.public_id } : {})
         }))
       };
 
