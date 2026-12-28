@@ -1,10 +1,12 @@
 import React,{useEffect,useMemo,useState}from'react';
 import{Search,MapPin,SlidersHorizontal,Plus,Heart,MessageCircle,UserRound,LogIn,LogOut,Home,ShieldCheck,ArrowRight,X,Menu,CheckCircle2,Send,ChevronDown}from'lucide-react';
 import { io } from 'socket.io-client';
+import { createIdentity, restoreIdentity, encryptForRecipients, decryptForUser } from './crypto.js';
 const API=(import.meta.env.VITE_API_URL||'/api').replace(/\/$/,'');
 const money=n=>new Intl.NumberFormat('vi-VN').format(n)+'đ';
 const token=()=>localStorage.getItem('rm_token');
 async function call(path,opts={}){const r=await fetch(API+path,{...opts,headers:{'Content-Type':'application/json',...(token()?{Authorization:'Bearer '+token()}:{}),...(opts.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Có lỗi xảy ra');return d}
+const cryptoBootstrapTasks=new Map();
 const demo=[
 {id:1,title:'Tìm một bạn nữ ở ghép, phòng thoáng mát',description:'Phòng sạch sẽ, có máy lạnh, máy giặt dùng chung. Mình đi làm giờ hành chính, ưu tiên bạn gọn gàng và tôn trọng không gian chung.',city:'TP. Hồ Chí Minh',district:'Bình Thạnh',price:2200000,gender_preference:'Nữ',move_in:'Có thể vào ngay',room_type:'Phòng riêng trong căn hộ',owner_name:'Minh Anh',user_id:1},
 {id:2,title:'Cần tìm bạn nam ở chung gần đại học',description:'Nhà có bếp, chỗ để xe và wifi. Chi phí điện nước chia theo thực tế. Phù hợp sinh viên hoặc người đi làm.',city:'TP. Hồ Chí Minh',district:'Gò Vấp',price:1600000,gender_preference:'Nam',move_in:'01/01/2027',room_type:'Ở ghép',owner_name:'Quốc Bảo',user_id:2},
@@ -15,10 +17,11 @@ function App(){
  const [user,setUser]=useState(null),[modal,setModal]=useState(''),[selected,setSelected]=useState(null),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
  const [authForm,setAuthForm]=useState({name:'',email:'',password:''}),[listing,setListing]=useState({title:'',description:'',city:'TP. Hồ Chí Minh',district:'',price:'',gender_preference:'Không yêu cầu',move_in:'',room_type:'Ở ghép'});
  const [profile,setProfile]=useState({name:'',phone:'',gender:'',occupation:'',bio:'',habits:''}),[messages,setMessages]=useState([]),[messageText,setMessageText]=useState(''),[conversations,setConversations]=useState([]),[inboxBusy,setInboxBusy]=useState(false),[unreadCount,setUnreadCount]=useState(0);
- useEffect(()=>{load();if(token())call('/auth/me').then(d=>{setUser(d.user);call('/unread-count').then(x=>setUnreadCount(x.count||0)).catch(()=>{});}).catch(()=>localStorage.removeItem('rm_token'))},[]);
+ const [cryptoIdentity,setCryptoIdentity]=useState(null),[cryptoRecord,setCryptoRecord]=useState(null),[recoveryKeyDisplay,setRecoveryKeyDisplay]=useState(''),[recoveryInput,setRecoveryInput]=useState(''),[cryptoBusy,setCryptoBusy]=useState(false);
+ useEffect(()=>{load();if(token())call('/auth/me').then(d=>{setUser(d.user);call('/unread-count').then(x=>setUnreadCount(x.count||0)).catch(()=>{});bootstrapCrypto(d.user).catch(e=>flash(e.message));}).catch(()=>localStorage.removeItem('rm_token'))},[]);
  useEffect(()=>{if(!user)return;const timer=setInterval(()=>{call('/unread-count').then(d=>setUnreadCount(d.count||0)).catch(()=>{});if(page==='inbox')loadConversations()},60000);return()=>clearInterval(timer)},[user?.id,page]);
  useEffect(()=>{
-  if(!user)return;
+  if(!user||!cryptoIdentity)return;
   const socket=io(import.meta.env.VITE_SOCKET_URL||'http://localhost:4000',{auth:{token:token()}});
   socket.on('connect_error',err=>console.error('Socket.IO:',err.message));
   socket.on('new_message',async({message,sender_name})=>{
@@ -26,7 +29,7 @@ function App(){
    const isOpen=selected?.user_id===message.sender_id;
    // Chỉ cập nhật nội dung khung chat đang mở (nếu đúng người gửi).
    if(isOpen){
-    try{const d=await call('/messages/'+message.sender_id);setMessages(d.messages||[])}catch{}
+    try{const d=await call('/messages/'+message.sender_id);setMessages(await decodeMessages(d.messages||[]))}catch(e){flash(e.message)}
    }
    // Cập nhật đúng một hội thoại trong state, không tải lại cả danh sách.
    setConversations(prev=>{
@@ -34,7 +37,7 @@ function App(){
     const updated={
      other_user_id:message.sender_id,
      other_name:existing?.other_name||sender_name||'Thành viên RoomMate',
-     last_message:message.body,
+     last_message:message.is_e2ee?'🔒 Tin nhắn được mã hóa':message.body,
      last_sender_id:message.sender_id,
      updated_at:message.created_at,
      unread_count:isOpen?0:(existing?.unread_count||0)+1
@@ -46,7 +49,46 @@ function App(){
    if(!isOpen)setUnreadCount(count=>count+1);
   });
   return()=>socket.disconnect();
- },[user?.id,selected?.user_id,page]);
+ },[user?.id,selected?.user_id,page,!!cryptoIdentity]);
+ async function bootstrapCrypto(account){
+  if(cryptoBootstrapTasks.has(account.id))return cryptoBootstrapTasks.get(account.id);
+  const task=(async()=>{
+   const d=await call('/crypto/keys/me');
+   if(d.keys){setCryptoRecord(d.keys);setRecoveryInput('');setModal('e2ee_unlock');return;}
+   const created=await createIdentity();
+   await call('/crypto/keys',{method:'POST',body:JSON.stringify(created.record)});
+   setCryptoIdentity(created.identity);setRecoveryKeyDisplay(created.recoveryKey);setModal('e2ee_setup');
+  })();
+  cryptoBootstrapTasks.set(account.id,task);
+  try{return await task}finally{cryptoBootstrapTasks.delete(account.id)}
+ }
+ async function unlockCrypto(e){
+  e.preventDefault();if(!cryptoRecord)return;setCryptoBusy(true);
+  try{const identity=await restoreIdentity(cryptoRecord,recoveryInput);setCryptoIdentity(identity);setRecoveryInput('');setModal('');flash('Đã mở khóa tin nhắn an toàn trên thiết bị này.');}
+  catch(err){flash(err.message)}finally{setCryptoBusy(false)}
+ }
+ async function getPeerKeys(userId){
+  const result=await call('/crypto/keys/'+userId);const keys=result.keys;
+  const pin=JSON.stringify({box_public_key:keys.box_public_key,sign_public_key:keys.sign_public_key});
+  const pinName='rm_keypin_'+userId;const previous=localStorage.getItem(pinName);
+  if(previous&&previous!==pin)throw new Error('Khóa bảo mật của người này đã thay đổi. Cần xác minh danh tính trước khi tiếp tục.');
+  if(!previous)localStorage.setItem(pinName,pin);
+  return keys;
+ }
+ async function decodeMessages(rows){
+  if(!cryptoIdentity)return rows.map(m=>({...m,display_body:m.is_e2ee?'🔒 Hãy mở khóa E2EE để đọc tin nhắn':m.body}));
+  const keyCache=new Map();
+  return Promise.all(rows.map(async m=>{
+   if(!m.is_e2ee)return {...m,display_body:m.body};
+   try{
+    let senderKeys;
+    if(m.sender_id===user.id)senderKeys={sign_public_key:cryptoIdentity.signPublicKey};
+    else {if(!keyCache.has(m.sender_id))keyCache.set(m.sender_id,getPeerKeys(m.sender_id));senderKeys=await keyCache.get(m.sender_id);}
+    const display_body=await decryptForUser(m.body,m,{...m,current_user_id:user.id},cryptoIdentity,senderKeys.sign_public_key);
+    return {...m,display_body};
+   }catch{return {...m,display_body:'🔒 Không thể giải mã hoặc xác minh tin nhắn'};}
+  }));
+ }
  async function load(){try{const d=await call('/listings');setItems(d.items)}catch{}}
  async function loadConversations(){
   if(!user)return;
@@ -57,24 +99,24 @@ function App(){
  }
  async function openConversation(c){
   setSelected({user_id:c.other_user_id,owner_name:c.other_name,title:c.listing_title||'Cuộc trò chuyện'});
-  try{const d=await call('/messages/'+c.other_user_id);setMessages(d.messages||[]);const u=await call('/unread-count');setUnreadCount(u.count||0);loadConversations()}
+  try{const d=await call('/messages/'+c.other_user_id);setMessages(await decodeMessages(d.messages||[]));const u=await call('/unread-count');setUnreadCount(u.count||0);loadConversations()}
   catch(e){setMessages([]);flash(e.message)}
  }
 
  const filtered=useMemo(()=>items.filter(x=>(`${x.title} ${x.description} ${x.district} ${x.city}`).toLowerCase().includes(query.toLowerCase())&&(district==='Tất cả khu vực'||x.district===district)&&(gender==='Tất cả'||x.gender_preference===gender||x.gender_preference==='Không yêu cầu')&&(budget==='all'||(budget==='under2'?x.price<2000000:budget==='2to3'?x.price>=2000000&&x.price<=3000000:x.price>3000000))),[items,query,district,gender,budget]);
  function flash(s){setNotice(s);setTimeout(()=>setNotice(''),3200)}
- async function submitAuth(e){e.preventDefault();setBusy(true);try{const d=await call('/auth/'+modal,{method:'POST',body:JSON.stringify(authForm)});localStorage.setItem('rm_token',d.token);setUser(d.user);setModal('');flash('Chào mừng bạn đến với RoomMate!')}catch(e){flash(e.message)}finally{setBusy(false)}}
+ async function submitAuth(e){e.preventDefault();setBusy(true);try{const d=await call('/auth/'+modal,{method:'POST',body:JSON.stringify(authForm)});localStorage.setItem('rm_token',d.token);setUser(d.user);setModal('');flash('Chào mừng bạn đến với RoomMate!');await bootstrapCrypto(d.user)}catch(e){flash(e.message)}finally{setBusy(false)}}
  async function submitListing(e){e.preventDefault();if(!user){setModal('login');return}setBusy(true);try{await call('/listings',{method:'POST',body:JSON.stringify({...listing,price:Number(listing.price)})});setModal('');setListing({title:'',description:'',city:'TP. Hồ Chí Minh',district:'',price:'',gender_preference:'Không yêu cầu',move_in:'',room_type:'Ở ghép'});await load();setPage('home');flash('Tin đăng đã được tạo!')}catch(e){flash(e.message)}finally{setBusy(false)}}
  async function openProfile(){if(!user){setModal('login');return}try{const d=await call('/profile/me');setProfile({...d.profile,name:d.profile.name||''})}catch{}setModal('profile')}
  async function saveProfile(e){e.preventDefault();try{await call('/profile/me',{method:'PUT',body:JSON.stringify(profile)});setUser({...user,name:profile.name});setModal('');flash('Đã cập nhật hồ sơ.')}catch(e){flash(e.message)}}
- async function openChat(item){if(!user){setModal('login');return}if(item.user_id===user.id){flash('Đây là tin đăng của bạn.');return}setSelected(item);try{const d=await call('/messages/'+item.user_id);setMessages(d.messages)}catch{setMessages([])}setModal('chat')}
- async function sendMessage(e){e.preventDefault();if(!messageText.trim())return;const body=messageText.trim();try{const d=await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body})});const sent=d.message||{sender_id:user.id,receiver_id:selected.user_id,body,created_at:new Date().toISOString()};setMessages(prev=>[...prev,sent]);setConversations(prev=>{const existing=prev.find(c=>c.other_user_id===selected.user_id);const updated={other_user_id:selected.user_id,other_name:existing?.other_name||selected.owner_name||'Thành viên RoomMate',last_message:sent.body,last_sender_id:user.id,updated_at:sent.created_at,unread_count:existing?.unread_count||0};return [updated,...prev.filter(c=>c.other_user_id!==selected.user_id)].sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at))});setMessageText('')}catch(e){flash(e.message)}}
+ async function openChat(item){if(!user){setModal('login');return}if(item.user_id===user.id){flash('Đây là tin đăng của bạn.');return}setSelected(item);try{const d=await call('/messages/'+item.user_id);setMessages(await decodeMessages(d.messages||[]))}catch{setMessages([])}setModal('chat')}
+ async function sendMessage(e){e.preventDefault();if(!messageText.trim())return;if(!cryptoIdentity){flash('Hãy mở khóa E2EE trước khi gửi tin nhắn.');return}const body=messageText.trim();try{const recipient=await getPeerKeys(selected.user_id);const encryptedBody=await encryptForRecipients(body,user.id,selected.user_id,cryptoIdentity,recipient.keys.box_public_key);const d=await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body:encryptedBody,is_e2ee:true})});const sent={...(d.message||{}),display_body:body,is_e2ee:true};setMessages(prev=>[...prev,sent]);setConversations(prev=>{const existing=prev.find(c=>c.other_user_id===selected.user_id);const updated={other_user_id:selected.user_id,other_name:existing?.other_name||selected.owner_name||'Thành viên RoomMate',last_message:'🔒 Tin nhắn được mã hóa',last_sender_id:user.id,updated_at:sent.created_at||new Date().toISOString(),unread_count:existing?.unread_count||0};return [updated,...prev.filter(c=>c.other_user_id!==selected.user_id)].sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at))});setMessageText('')}catch(e){flash(e.message)}}
  const districts=['Tất cả khu vực','Bình Thạnh','Gò Vấp','Thủ Đức','Quận 1','Quận 3','Tân Bình','Phú Nhuận','Quận 7'];
  return <div className="min-h-screen bg-[#f7f8f6] text-slate-800">
  <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/90 backdrop-blur"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4">
  <button onClick={()=>setPage('home')} className="flex items-center gap-2"><span className="grid h-9 w-9 place-items-center rounded-xl bg-brand-600 text-white"><Home size={19}/></span><span className="text-xl font-extrabold tracking-tight">room<span className="text-brand-600">mate.</span></span></button>
  <nav className="hidden items-center gap-8 text-sm font-semibold text-slate-600 md:flex"><button onClick={()=>setPage('home')} className="hover:text-brand-600">Khám phá</button><button onClick={()=>setPage('how')} className="hover:text-brand-600">Cách hoạt động</button><button onClick={()=>setPage('safety')} className="hover:text-brand-600">An toàn</button></nav>
- <div className="flex items-center gap-2">{user?<><button onClick={()=>{setSelected(null);setMessages([]);setPage('inbox');loadConversations()}} className="relative flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold text-slate-700 hover:bg-slate-50"><MessageCircle size={17}/> <span className="hidden sm:inline">Tin nhắn</span>{unreadCount>0&&<span className="absolute -right-2 -top-2 grid h-5 min-w-5 place-items-center rounded-full bg-red-600 px-1 text-[10px] font-extrabold leading-none text-white ring-2 ring-white">{unreadCount>99?'99+':unreadCount}</span>}</button><button onClick={openProfile} className="hidden items-center gap-2 rounded-full border px-3 py-2 text-sm font-semibold sm:flex"><UserRound size={16}/>{user.name}</button><button className="rounded-xl p-2 text-slate-500 hover:bg-slate-100" title="Đăng xuất" onClick={()=>{localStorage.removeItem('rm_token');setUser(null);flash('Bạn đã đăng xuất.')}}><LogOut size={18}/></button></>:<button onClick={()=>setModal('login')} className="rounded-xl px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-100">Đăng nhập</button>}<button onClick={()=>{if(!user)setModal('login');else setModal('listing')}} className="flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-brand-700"><Plus size={17}/> <span className="hidden sm:inline">Đăng tin</span></button></div>
+ <div className="flex items-center gap-2">{user?<><button onClick={()=>{setSelected(null);setMessages([]);setPage('inbox');loadConversations()}} className="relative flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold text-slate-700 hover:bg-slate-50"><MessageCircle size={17}/> <span className="hidden sm:inline">Tin nhắn</span>{unreadCount>0&&<span className="absolute -right-2 -top-2 grid h-5 min-w-5 place-items-center rounded-full bg-red-600 px-1 text-[10px] font-extrabold leading-none text-white ring-2 ring-white">{unreadCount>99?'99+':unreadCount}</span>}</button><button onClick={openProfile} className="hidden items-center gap-2 rounded-full border px-3 py-2 text-sm font-semibold sm:flex"><UserRound size={16}/>{user.name}</button><button className="rounded-xl p-2 text-slate-500 hover:bg-slate-100" title="Đăng xuất" onClick={()=>{localStorage.removeItem('rm_token');setUser(null);setCryptoIdentity(null);setCryptoRecord(null);flash('Bạn đã đăng xuất.')}}><LogOut size={18}/></button></>:<button onClick={()=>setModal('login')} className="rounded-xl px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-100">Đăng nhập</button>}<button onClick={()=>{if(!user)setModal('login');else setModal('listing')}} className="flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-brand-700"><Plus size={17}/> <span className="hidden sm:inline">Đăng tin</span></button></div>
  </div></header>
  <main className="mx-auto max-w-7xl px-5 pb-20">
  {page==='home'?<>
@@ -130,12 +172,12 @@ function App(){
           <div className="grid h-10 w-10 place-items-center rounded-full bg-emerald-100 font-extrabold text-brand-700">{(selected.owner_name||'R').slice(0,1).toUpperCase()}</div>
           <div>
             <h2 className="font-extrabold">{selected.owner_name||'Thành viên RoomMate'}</h2>
-            <p className="text-xs text-slate-500">Cuộc trò chuyện riêng</p>
+            <p className="text-xs text-slate-500">🔒 Mã hóa đầu cuối · khóa riêng trên thiết bị</p>
           </div>
         </div>
         <div className="flex flex-1 flex-col gap-3 overflow-y-auto bg-slate-50/70 p-4">
           {messages.map((m,i)=><div key={m.id||i} className={`max-w-[82%] rounded-2xl px-4 py-3 text-sm shadow-sm ${m.sender_id===user.id?'ml-auto bg-brand-600 text-white':'mr-auto border border-slate-200 bg-white text-slate-700'}`}>
-            <p className="whitespace-pre-wrap break-words">{m.body}</p>
+            <p className="whitespace-pre-wrap break-words">{m.display_body||(m.is_e2ee?'🔒 Không thể giải mã tin nhắn':m.body)}</p>
             <p className={`mt-1 text-[10px] ${m.sender_id===user.id?'text-white/70':'text-slate-400'}`}>{m.created_at?new Date(m.created_at).toLocaleString('vi-VN'):''}</p>
           </div>)}
           {!messages.length&&<p className="m-auto text-sm text-slate-400">Chưa có tin nhắn. Hãy gửi lời chào để bắt đầu.</p>}
@@ -153,12 +195,14 @@ function App(){
  </main>
  <footer className="border-t border-slate-200 bg-white"><div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-8"><div><div className="text-lg font-extrabold">room<span className="text-brand-600">mate.</span></div><p className="mt-1 text-xs text-slate-500">Tìm người hợp, sẻ chia không gian sống.</p></div><p className="text-xs text-slate-400">© 2026 RoomMate. Sản phẩm MVP.</p></div></footer>
  {notice&&<div className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white shadow-xl"><CheckCircle2 size={17} className="text-emerald-300"/>{notice}</div>}
- {modal&&<div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm" onMouseDown={e=>{if(e.target===e.currentTarget)setModal('')}}><div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl md:p-8"><div className="mb-6 flex items-start justify-between"><div><p className="text-xs font-extrabold uppercase tracking-widest text-brand-600">RoomMate</p><h2 className="mt-1 text-2xl font-black">{modal==='login'?'Chào mừng trở lại':modal==='register'?'Tạo tài khoản':modal==='listing'?'Đăng tin tìm bạn trọ':modal==='profile'?'Hồ sơ của tôi':modal==='chat'?'Trò chuyện':selected?.title||'Chi tiết tin đăng'}</h2></div><button onClick={()=>setModal('')} className="rounded-full p-2 hover:bg-slate-100"><X size={20}/></button></div>
+ {modal&&<div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm" onMouseDown={e=>{if(e.target===e.currentTarget&&!['e2ee_setup','e2ee_unlock'].includes(modal))setModal('')}}><div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl md:p-8"><div className="mb-6 flex items-start justify-between"><div><p className="text-xs font-extrabold uppercase tracking-widest text-brand-600">RoomMate</p><h2 className="mt-1 text-2xl font-black">{modal==='e2ee_setup'?'Lưu Recovery Key':modal==='e2ee_unlock'?'Mở khóa tin nhắn':modal==='login'?'Chào mừng trở lại':modal==='register'?'Tạo tài khoản':modal==='listing'?'Đăng tin tìm bạn trọ':modal==='profile'?'Hồ sơ của tôi':modal==='chat'?'Trò chuyện':selected?.title||'Chi tiết tin đăng'}</h2></div>{!['e2ee_setup','e2ee_unlock'].includes(modal)&&<button onClick={()=>setModal('')} className="rounded-full p-2 hover:bg-slate-100"><X size={20}/></button>}</div>
+ {modal==='e2ee_setup'&&<div className="space-y-4"><div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">Đây là Recovery Key duy nhất để khôi phục khóa riêng trên thiết bị khác. RoomMate không thể tạo lại nếu bạn làm mất mã này.</div><div className="break-all rounded-xl bg-slate-100 p-4 font-mono text-sm select-all">{recoveryKeyDisplay}</div><button type="button" onClick={()=>{navigator.clipboard?.writeText(recoveryKeyDisplay);flash('Đã sao chép Recovery Key.')}} className="w-full rounded-xl border border-slate-300 py-3 font-bold">Sao chép Recovery Key</button><button type="button" onClick={()=>{setRecoveryKeyDisplay('');setModal('');flash('E2EE đã sẵn sàng. Hãy cất Recovery Key ở nơi an toàn.')}} className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white">Tôi đã lưu Recovery Key</button></div>}
+ {modal==='e2ee_unlock'&&<form onSubmit={unlockCrypto} className="space-y-4"><p className="text-sm leading-6 text-slate-600">Nhập Recovery Key đã lưu khi thiết lập RoomMate lần đầu để giải mã khóa riêng trên thiết bị này.</p><Field label="Recovery Key"><textarea required rows="3" value={recoveryInput} onChange={e=>setRecoveryInput(e.target.value)} className="input font-mono" placeholder="Dán Recovery Key tại đây"/></Field><button disabled={cryptoBusy} className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white disabled:opacity-50">{cryptoBusy?'Đang mở khóa...':'Mở khóa an toàn'}</button></form>}
  {['login','register'].includes(modal)&&<form onSubmit={submitAuth} className="space-y-4">{modal==='register'&&<Field label="Họ và tên"><input required value={authForm.name} onChange={e=>setAuthForm({...authForm,name:e.target.value})} placeholder="Tên hiển thị" className="input"/></Field>}<Field label="Email"><input required type="email" value={authForm.email} onChange={e=>setAuthForm({...authForm,email:e.target.value})} placeholder="you@example.com" className="input"/></Field><Field label="Mật khẩu"><input required minLength="8" type="password" value={authForm.password} onChange={e=>setAuthForm({...authForm,password:e.target.value})} placeholder="Ít nhất 8 ký tự" className="input"/></Field><button disabled={busy} className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white disabled:opacity-50">{busy?'Đang xử lý...':modal==='login'?'Đăng nhập':'Tạo tài khoản'}</button><p className="text-center text-sm text-slate-500">{modal==='login'?'Chưa có tài khoản?':'Đã có tài khoản?'} <button type="button" onClick={()=>setModal(modal==='login'?'register':'login')} className="font-bold text-brand-700">{modal==='login'?'Đăng ký':'Đăng nhập'}</button></p></form>}
  {modal==='listing'&&<form onSubmit={submitListing} className="grid gap-4 sm:grid-cols-2"><Field label="Tiêu đề tin" wide><input required value={listing.title} onChange={e=>setListing({...listing,title:e.target.value})} className="input" placeholder="Ví dụ: Tìm bạn nữ ở ghép"/></Field><Field label="Thành phố"><input required value={listing.city} onChange={e=>setListing({...listing,city:e.target.value})} className="input"/></Field><Field label="Quận / huyện"><input required value={listing.district} onChange={e=>setListing({...listing,district:e.target.value})} className="input" placeholder="Bình Thạnh"/></Field><Field label="Chi phí mỗi tháng (VNĐ)"><input required type="number" min="1" value={listing.price} onChange={e=>setListing({...listing,price:e.target.value})} className="input" placeholder="2000000"/></Field><Field label="Giới tính mong muốn"><select value={listing.gender_preference} onChange={e=>setListing({...listing,gender_preference:e.target.value})} className="input"><option>Không yêu cầu</option><option>Nam</option><option>Nữ</option></select></Field><Field label="Loại hình"><select value={listing.room_type} onChange={e=>setListing({...listing,room_type:e.target.value})} className="input"><option>Ở ghép</option><option>Phòng riêng trong căn hộ</option><option>Căn hộ</option><option>Nhà nguyên căn</option></select></Field><Field label="Thời gian vào ở"><input value={listing.move_in} onChange={e=>setListing({...listing,move_in:e.target.value})} className="input" placeholder="Có thể vào ngay"/></Field><Field label="Mô tả chi tiết" wide><textarea required rows="4" value={listing.description} onChange={e=>setListing({...listing,description:e.target.value})} className="input" placeholder="Mô tả phòng, tiện ích và người bạn mong muốn..."/></Field><button disabled={busy} className="sm:col-span-2 rounded-xl bg-brand-600 py-3 font-bold text-white">{busy?'Đang đăng...':'Đăng tin tìm bạn'}</button></form>}
  {modal==='profile'&&<form onSubmit={saveProfile} className="space-y-4">{[['name','Họ và tên'],['phone','Số điện thoại'],['occupation','Nghề nghiệp'],['gender','Giới tính'],['habits','Thói quen sinh hoạt']].map(([k,l])=><Field key={k} label={l}><input value={profile[k]||''} onChange={e=>setProfile({...profile,[k]:e.target.value})} className="input"/></Field>)}<Field label="Giới thiệu bản thân"><textarea rows="3" value={profile.bio||''} onChange={e=>setProfile({...profile,bio:e.target.value})} className="input"/></Field><button className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white">Lưu hồ sơ</button></form>}
  {modal==='detail'&&selected&&<div><div className="flex items-center gap-2 text-sm text-slate-500"><MapPin size={16}/>{selected.district}, {selected.city}</div><p className="mt-4 text-2xl font-black text-brand-700">{money(selected.price)}<span className="text-sm font-medium text-slate-400">/tháng</span></p><p className="mt-4 leading-7 text-slate-600">{selected.description}</p><div className="mt-5 grid grid-cols-2 gap-3">{[['Giới tính',selected.gender_preference],['Loại hình',selected.room_type],['Thời gian vào ở',selected.move_in||'Thỏa thuận'],['Người đăng',selected.owner_name]].map(([a,b])=><div className="rounded-xl bg-slate-50 p-3" key={a}><p className="text-xs text-slate-400">{a}</p><p className="mt-1 text-sm font-bold">{b}</p></div>)}</div><button onClick={()=>openChat(selected)} className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 py-3 font-bold text-white"><MessageCircle size={18}/> Nhắn tin cho người đăng</button></div>}
- {modal==='chat'&&selected&&<div><p className="mb-4 text-sm text-slate-500">Trao đổi với {selected.owner_name}. Không gửi mã OTP hoặc thông tin tài chính nhạy cảm.</p><div className="mb-4 flex max-h-72 min-h-32 flex-col gap-2 overflow-y-auto rounded-xl bg-slate-50 p-3">{messages.map((m,i)=><div key={m.id||i} className={`max-w-[85%] rounded-xl px-3 py-2 text-sm ${m.sender_id===user.id?'ml-auto bg-brand-600 text-white':'bg-white text-slate-700'}`}>{m.body}</div>)}{!messages.length&&<p className="m-auto text-sm text-slate-400">Hãy gửi lời chào để bắt đầu cuộc trò chuyện.</p>}</div><form onSubmit={sendMessage} className="flex gap-2"><input value={messageText} onChange={e=>setMessageText(e.target.value)} className="input" placeholder="Nhập tin nhắn..."/><button className="rounded-xl bg-brand-600 px-4 text-white"><Send size={18}/></button></form></div>}
+ {modal==='chat'&&selected&&<div><p className="mb-4 text-sm text-slate-500">Trao đổi với {selected.owner_name}. Tin nhắn mới được mã hóa đầu cuối. Không gửi mã OTP hoặc thông tin tài chính nhạy cảm.</p><div className="mb-4 flex max-h-72 min-h-32 flex-col gap-2 overflow-y-auto rounded-xl bg-slate-50 p-3">{messages.map((m,i)=><div key={m.id||i} className={`max-w-[85%] rounded-xl px-3 py-2 text-sm ${m.sender_id===user.id?'ml-auto bg-brand-600 text-white':'bg-white text-slate-700'}`}>{m.display_body||(m.is_e2ee?'🔒 Không thể giải mã tin nhắn':m.body)}</div>)}{!messages.length&&<p className="m-auto text-sm text-slate-400">Hãy gửi lời chào để bắt đầu cuộc trò chuyện.</p>}</div><form onSubmit={sendMessage} className="flex gap-2"><input value={messageText} onChange={e=>setMessageText(e.target.value)} className="input" placeholder="Nhập tin nhắn..."/><button className="rounded-xl bg-brand-600 px-4 text-white"><Send size={18}/></button></form></div>}
  </div></div>}
  </div>
 }
