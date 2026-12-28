@@ -230,26 +230,25 @@ app.get('/api/unread-count',auth,async(req,res)=>{
 });
 app.get('/api/messages/:userId',auth,async(req,res)=>{
  const other=req.params.userId;
- const {error:readError}=await db.from('messages').update({is_read:true}).eq('sender_id',other).eq('receiver_id',req.user.id).eq('is_read',false);
- if(readError)return fail(res,'Không thể cập nhật trạng thái đã đọc.');
- const {data,error}=await db.from('messages').select('*').or(`and(sender_id.eq.${req.user.id},receiver_id.eq.${other}),and(sender_id.eq.${other},receiver_id.eq.${req.user.id})`).order('created_at',{ascending:true});
- if(error)return fail(res,'Không thể tải tin nhắn.');
- res.json({messages:data||[]});
+ const [readResult,messageResult]=await Promise.all([
+  db.from('messages').update({is_read:true}).eq('sender_id',other).eq('receiver_id',req.user.id).eq('is_read',false),
+  db.from('messages').select('*').or(`and(sender_id.eq.${req.user.id},receiver_id.eq.${other}),and(sender_id.eq.${other},receiver_id.eq.${req.user.id})`).order('created_at',{ascending:true})
+ ]);
+ if(readResult.error)return fail(res,'Không thể cập nhật trạng thái đã đọc.');
+ if(messageResult.error)return fail(res,'Không thể tải tin nhắn.');
+ res.json({messages:messageResult.data||[]});
 });
 app.post('/api/messages',auth,async(req,res)=>{
  const {receiver_id,body,is_e2ee}=req.body||{};
  if(!receiver_id||typeof body!=='string'||!body.trim()||body.length>20000||is_e2ee!==true)return fail(res,'Tin nhắn phải được mã hóa đầu cuối trước khi gửi.',400);
  if(receiver_id===req.user.id)return fail(res,'Bạn không thể nhắn tin cho chính mình.',400);
- const {data:receiver,error:lookupError}=await getUser(receiver_id);
- if(lookupError)return fail(res,'Không thể kiểm tra người nhận.');
- if(!receiver)return fail(res,'Người nhận không tồn tại.',404);
+ // Bản ghi khóa E2EE xác nhận người nhận tồn tại và đã bật mã hóa.
  const {data:receiverKeys,error:keyError}=await db.from('user_crypto_keys').select('user_id').eq('user_id',receiver_id).maybeSingle();
  if(keyError)return fail(res,'Không thể kiểm tra khóa người nhận.');
  if(!receiverKeys)return fail(res,'Người nhận chưa thiết lập mã hóa đầu cuối.',409);
  const {data:message,error}=await db.from('messages').insert({sender_id:req.user.id,receiver_id,body:body.trim(),is_e2ee:true}).select().single();
  if(error)return fail(res,'Không thể gửi tin nhắn.');
- const {data:sender}=await db.from('users').select('id,name').eq('id',req.user.id).maybeSingle();
- io.to(`user:${receiver_id}`).emit('new_message',{message,sender_name:sender?.name||'Thành viên RoomMate'});
+ io.to(`user:${receiver_id}`).emit('new_message',{message});
  res.status(201).json({message});
 });
 app.use((err,req,res,next)=>{console.error(err);res.status(500).json({error:'Đã xảy ra lỗi máy chủ.'});});

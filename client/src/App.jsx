@@ -7,6 +7,8 @@ const money=n=>new Intl.NumberFormat('vi-VN').format(n)+'đ';
 const token=()=>localStorage.getItem('rm_token');
 async function call(path,opts={}){const r=await fetch(API+path,{...opts,cache:opts.cache||'no-store',headers:{'Content-Type':'application/json',...(token()?{Authorization:'Bearer '+token()}:{}),...(opts.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Có lỗi xảy ra');return d}
 const cryptoBootstrapTasks=new Map();
+// Cache khóa công khai trong phiên để không gọi API cho mỗi tin nhắn.
+const peerKeyCache=new Map();
 const demo=[
 {id:1,title:'Tìm một bạn nữ ở ghép, phòng thoáng mát',description:'Phòng sạch sẽ, có máy lạnh, máy giặt dùng chung. Mình đi làm giờ hành chính, ưu tiên bạn gọn gàng và tôn trọng không gian chung.',city:'TP. Hồ Chí Minh',district:'Bình Thạnh',price:2200000,gender_preference:'Nữ',move_in:'Có thể vào ngay',room_type:'Phòng riêng trong căn hộ',owner_name:'Minh Anh',user_id:1},
 {id:2,title:'Cần tìm bạn nam ở chung gần đại học',description:'Nhà có bếp, chỗ để xe và wifi. Chi phí điện nước chia theo thực tế. Phù hợp sinh viên hoặc người đi làm.',city:'TP. Hồ Chí Minh',district:'Gò Vấp',price:1600000,gender_preference:'Nam',move_in:'01/01/2027',room_type:'Ở ghép',owner_name:'Quốc Bảo',user_id:2},
@@ -32,7 +34,11 @@ function App(){
    const isOpen=selected?.user_id===message.sender_id;
    // Chỉ cập nhật nội dung khung chat đang mở (nếu đúng người gửi).
    if(isOpen){
-    try{const d=await call('/messages/'+message.sender_id);setMessages(await decodeMessages(d.messages||[]))}catch(e){flash(e.message)}
+    try{
+     const senderKeys=await getPeerKeys(message.sender_id);
+     const display_body=await decryptForUser(message.body,{...message,current_user_id:user.id},cryptoIdentity,senderKeys.sign_public_key);
+     setMessages(prev=>prev.some(m=>m.id===message.id)?prev:[...prev,{...message,display_body}]);
+    }catch(e){console.error('[RoomMate receive]',e);setMessages(prev=>prev.some(m=>m.id===message.id)?prev:[...prev,{...message,display_body:'🔒 Không thể giải mã hoặc xác minh tin nhắn'}]);}
    }
    // Cập nhật đúng một hội thoại trong state, không tải lại cả danh sách.
    setConversations(prev=>{
@@ -80,17 +86,20 @@ function App(){
   catch(err){flash(err.message)}finally{setCryptoBusy(false)}
  }
  async function getPeerKeys(userId){
-  const result=await call('/crypto/keys/'+userId);
-  const keys=result?.keys;
-  if(!keys?.box_public_key||!keys?.sign_public_key){
-   throw new Error('Tài khoản người nhận chưa có bộ khóa E2EE. Hãy yêu cầu họ đăng nhập và thiết lập mã hóa trước.');
-  }
-  const pin=JSON.stringify({box_public_key:keys.box_public_key,sign_public_key:keys.sign_public_key});
-  const pinName='rm_keypin_'+userId;
-  const previous=localStorage.getItem(pinName);
-  if(previous&&previous!==pin)throw new Error('Khóa bảo mật của người này đã thay đổi. Cần xác minh danh tính trước khi tiếp tục.');
-  if(!previous)localStorage.setItem(pinName,pin);
-  return keys;
+  if(peerKeyCache.has(userId))return peerKeyCache.get(userId);
+  const task=(async()=>{
+   const result=await call('/crypto/keys/'+userId);
+   const keys=result?.keys;
+   if(!keys?.box_public_key||!keys?.sign_public_key)throw new Error('Tài khoản người nhận chưa có bộ khóa E2EE. Hãy yêu cầu họ đăng nhập và thiết lập mã hóa trước.');
+   const pin=JSON.stringify({box_public_key:keys.box_public_key,sign_public_key:keys.sign_public_key});
+   const pinName='rm_keypin_'+userId;
+   const previous=localStorage.getItem(pinName);
+   if(previous&&previous!==pin)throw new Error('Khóa bảo mật của người này đã thay đổi. Cần xác minh danh tính trước khi tiếp tục.');
+   if(!previous)localStorage.setItem(pinName,pin);
+   return keys;
+  })();
+  peerKeyCache.set(userId,task);
+  try{return await task}catch(error){peerKeyCache.delete(userId);throw error}
  }
  async function decodeMessages(rows){
   if(!cryptoIdentity)return rows.map(m=>({...m,display_body:m.is_e2ee?'🔒 Hãy mở khóa E2EE để đọc tin nhắn':m.body}));
@@ -116,8 +125,13 @@ function App(){
  }
  async function openConversation(c){
   setSelected({user_id:c.other_user_id,owner_name:c.other_name,title:c.listing_title||'Cuộc trò chuyện'});
-  try{const d=await call('/messages/'+c.other_user_id);setMessages(await decodeMessages(d.messages||[]));const u=await call('/unread-count');setUnreadCount(u.count||0);loadConversations()}
-  catch(e){setMessages([]);flash(e.message)}
+  setMessages([]);
+  try{
+   const [d,u]=await Promise.all([call('/messages/'+c.other_user_id),call('/unread-count')]);
+   setMessages(await decodeMessages(d.messages||[]));
+   setUnreadCount(u.count||0);
+   setConversations(prev=>prev.map(x=>x.other_user_id===c.other_user_id?{...x,unread_count:0}:x));
+  }catch(e){setMessages([]);flash(e.message)}
  }
 
  const filtered=useMemo(()=>items.filter(x=>(`${x.title} ${x.description} ${x.district} ${x.city}`).toLowerCase().includes(query.toLowerCase())&&(district==='Tất cả khu vực'||x.district===district)&&(gender==='Tất cả'||x.gender_preference===gender||x.gender_preference==='Không yêu cầu')&&(budget==='all'||(budget==='under2'?x.price<2000000:budget==='2to3'?x.price>=2000000&&x.price<=3000000:x.price>3000000))),[items,query,district,gender,budget]);
@@ -151,24 +165,32 @@ function App(){
  async function openChat(item){if(!user){setModal('login');return}if(item.user_id===user.id){flash('Đây là tin đăng của bạn.');return}setSelected(item);try{const d=await call('/messages/'+item.user_id);setMessages(await decodeMessages(d.messages||[]))}catch{setMessages([])}setModal('chat')}
  async function sendMessage(e){
   e.preventDefault();
-  if(!messageText.trim())return;
+  const body=messageText.trim();
+  if(!body)return;
   if(!cryptoIdentity){flash('Hãy mở khóa E2EE trước khi gửi tin nhắn.');return}
   if(!selected?.user_id){flash('Không tìm thấy người nhận tin nhắn.');return}
-  const body=messageText.trim();
+  const receiverId=selected.user_id;
+  const tempId='pending-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+  const optimistic={id:tempId,sender_id:user.id,receiver_id:receiverId,body:'',display_body:body,is_e2ee:true,created_at:new Date().toISOString(),_pending:true};
+  setMessages(prev=>[...prev,optimistic]);
+  setMessageText('');
   try{
-   const recipient=await getPeerKeys(selected.user_id);
-   if(!recipient?.box_public_key)throw new Error('Người nhận chưa thiết lập khóa mã hóa E2EE.');
-   const encryptedBody=await encryptForRecipients(body,user.id,selected.user_id,cryptoIdentity,recipient.box_public_key);
-   const d=await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body:encryptedBody,is_e2ee:true})});
+   const recipient=await getPeerKeys(receiverId);
+   const encryptedBody=await encryptForRecipients(body,user.id,receiverId,cryptoIdentity,recipient.box_public_key);
+   const d=await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:receiverId,body:encryptedBody,is_e2ee:true})});
    const sent={...(d.message||{}),display_body:body,is_e2ee:true};
-   setMessages(prev=>[...prev,sent]);
+   setMessages(prev=>prev.map(m=>m.id===tempId?sent:m));
    setConversations(prev=>{
-    const existing=prev.find(c=>c.other_user_id===selected.user_id);
-    const updated={other_user_id:selected.user_id,other_name:existing?.other_name||selected.owner_name||'Thành viên RoomMate',last_message:'🔒 Tin nhắn được mã hóa',last_sender_id:user.id,updated_at:sent.created_at||new Date().toISOString(),unread_count:existing?.unread_count||0};
-    return [updated,...prev.filter(c=>c.other_user_id!==selected.user_id)].sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at));
+    const existing=prev.find(c=>c.other_user_id===receiverId);
+    const updated={other_user_id:receiverId,other_name:existing?.other_name||selected.owner_name||'Thành viên RoomMate',last_message:'🔒 Tin nhắn được mã hóa',last_sender_id:user.id,updated_at:sent.created_at||optimistic.created_at,unread_count:existing?.unread_count||0};
+    return [updated,...prev.filter(c=>c.other_user_id!==receiverId)].sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at));
    });
-   setMessageText('');
-  }catch(e){console.error('[RoomMate Send E2EE]',e);flash(e.message||'Không thể gửi tin nhắn.');}
+  }catch(e){
+   setMessages(prev=>prev.filter(m=>m.id!==tempId));
+   setMessageText(body);
+   console.error('[RoomMate Send E2EE]',e);
+   flash(e.message||'Không thể gửi tin nhắn.');
+  }
  }
  const districts=['Tất cả khu vực','Bình Thạnh','Gò Vấp','Thủ Đức','Quận 1','Quận 3','Tân Bình','Phú Nhuận','Quận 7'];
  return <div className="min-h-screen bg-[#f7f8f6] text-slate-800">
