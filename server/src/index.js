@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
+import { createServer } from 'http';
+import { Server } from 'socket.io';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
@@ -9,8 +11,30 @@ import db from './db.js';
 import { auth } from './middleware.js';
 
 const app=express(), PORT=process.env.PORT||4000;
+const httpServer=createServer(app);
 const SECRET=process.env.JWT_SECRET;
 if(!SECRET || SECRET.length<32) throw new Error('JWT_SECRET must contain at least 32 characters.');
+
+const allowedOrigins=(process.env.CLIENT_ORIGIN||'http://localhost:5173').split(',').map(s=>s.trim());
+const io=new Server(httpServer,{
+ cors:{origin:allowedOrigins,methods:['GET','POST']}
+});
+
+// Xác thực kết nối realtime bằng JWT mà RoomMate đang sử dụng.
+io.use((socket,next)=>{
+ try{
+  const userToken=socket.handshake.auth?.token;
+  if(!userToken)return next(new Error('Chưa đăng nhập'));
+  const decoded=jwt.verify(userToken,SECRET);
+  socket.data.userId=decoded.id;
+  next();
+ }catch{next(new Error('Token không hợp lệ'));}
+});
+
+// Mỗi người dùng chỉ tham gia phòng riêng của chính họ.
+io.on('connection',socket=>{
+ socket.join(`user:${socket.data.userId}`);
+});
 app.use(helmet());
 app.use(cors({origin:(process.env.CLIENT_ORIGIN||'http://localhost:5173').split(',').map(s=>s.trim())}));
 app.use(express.json({limit:'1mb'})); app.use(morgan('dev'));
@@ -197,7 +221,11 @@ app.post('/api/messages',auth,async(req,res)=>{
  if(!receiver)return fail(res,'Người nhận không tồn tại.',404);
  const {data:message,error}=await db.from('messages').insert({sender_id:req.user.id,receiver_id,body:body.trim()}).select().single();
  if(error)return fail(res,'Không thể gửi tin nhắn.');
+ // Đính kèm tên người gửi để phía nhận cập nhật đúng dòng hội thoại,
+ // không cần tải lại toàn bộ danh sách.
+ const {data:sender}=await db.from('users').select('id,name').eq('id',req.user.id).maybeSingle();
+ io.to(`user:${receiver_id}`).emit('new_message',{message,sender_name:sender?.name||'Thành viên RoomMate'});
  res.status(201).json({message});
 });
 app.use((err,req,res,next)=>{console.error(err);res.status(500).json({error:'Đã xảy ra lỗi máy chủ.'});});
-app.listen(PORT,()=>console.log(`RoomMate API running at http://localhost:${PORT}`));
+httpServer.listen(PORT,()=>console.log(`RoomMate API running at http://localhost:${PORT}`));

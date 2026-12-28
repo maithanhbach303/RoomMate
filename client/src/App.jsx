@@ -1,5 +1,6 @@
 import React,{useEffect,useMemo,useState}from'react';
 import{Search,MapPin,SlidersHorizontal,Plus,Heart,MessageCircle,UserRound,LogIn,LogOut,Home,ShieldCheck,ArrowRight,X,Menu,CheckCircle2,Send,ChevronDown}from'lucide-react';
+import { io } from 'socket.io-client';
 const API=(import.meta.env.VITE_API_URL||'/api').replace(/\/$/,'');
 const money=n=>new Intl.NumberFormat('vi-VN').format(n)+'đ';
 const token=()=>localStorage.getItem('rm_token');
@@ -15,7 +16,37 @@ function App(){
  const [authForm,setAuthForm]=useState({name:'',email:'',password:''}),[listing,setListing]=useState({title:'',description:'',city:'TP. Hồ Chí Minh',district:'',price:'',gender_preference:'Không yêu cầu',move_in:'',room_type:'Ở ghép'});
  const [profile,setProfile]=useState({name:'',phone:'',gender:'',occupation:'',bio:'',habits:''}),[messages,setMessages]=useState([]),[messageText,setMessageText]=useState(''),[conversations,setConversations]=useState([]),[inboxBusy,setInboxBusy]=useState(false),[unreadCount,setUnreadCount]=useState(0);
  useEffect(()=>{load();if(token())call('/auth/me').then(d=>{setUser(d.user);call('/unread-count').then(x=>setUnreadCount(x.count||0)).catch(()=>{});}).catch(()=>localStorage.removeItem('rm_token'))},[]);
- useEffect(()=>{if(!user)return;const timer=setInterval(()=>{call('/unread-count').then(d=>setUnreadCount(d.count||0)).catch(()=>{});if(page==='inbox')loadConversations()},10000);return()=>clearInterval(timer)},[user?.id,page]);
+ useEffect(()=>{if(!user)return;const timer=setInterval(()=>{call('/unread-count').then(d=>setUnreadCount(d.count||0)).catch(()=>{});if(page==='inbox')loadConversations()},60000);return()=>clearInterval(timer)},[user?.id,page]);
+ useEffect(()=>{
+  if(!user)return;
+  const socket=io(import.meta.env.VITE_SOCKET_URL||'http://localhost:4000',{auth:{token:token()}});
+  socket.on('connect_error',err=>console.error('Socket.IO:',err.message));
+  socket.on('new_message',async({message,sender_name})=>{
+   if(!message)return;
+   const isOpen=selected?.user_id===message.sender_id;
+   // Chỉ cập nhật nội dung khung chat đang mở (nếu đúng người gửi).
+   if(isOpen){
+    try{const d=await call('/messages/'+message.sender_id);setMessages(d.messages||[])}catch{}
+   }
+   // Cập nhật đúng một hội thoại trong state, không tải lại cả danh sách.
+   setConversations(prev=>{
+    const existing=prev.find(c=>c.other_user_id===message.sender_id);
+    const updated={
+     other_user_id:message.sender_id,
+     other_name:existing?.other_name||sender_name||'Thành viên RoomMate',
+     last_message:message.body,
+     last_sender_id:message.sender_id,
+     updated_at:message.created_at,
+     unread_count:isOpen?0:(existing?.unread_count||0)+1
+    };
+    return [updated,...prev.filter(c=>c.other_user_id!==message.sender_id)]
+     .sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at));
+   });
+   // Chỉ tăng tổng chưa đọc khi người nhận chưa mở cuộc trò chuyện này.
+   if(!isOpen)setUnreadCount(count=>count+1);
+  });
+  return()=>socket.disconnect();
+ },[user?.id,selected?.user_id,page]);
  async function load(){try{const d=await call('/listings');setItems(d.items)}catch{}}
  async function loadConversations(){
   if(!user)return;
@@ -37,7 +68,7 @@ function App(){
  async function openProfile(){if(!user){setModal('login');return}try{const d=await call('/profile/me');setProfile({...d.profile,name:d.profile.name||''})}catch{}setModal('profile')}
  async function saveProfile(e){e.preventDefault();try{await call('/profile/me',{method:'PUT',body:JSON.stringify(profile)});setUser({...user,name:profile.name});setModal('');flash('Đã cập nhật hồ sơ.')}catch(e){flash(e.message)}}
  async function openChat(item){if(!user){setModal('login');return}if(item.user_id===user.id){flash('Đây là tin đăng của bạn.');return}setSelected(item);try{const d=await call('/messages/'+item.user_id);setMessages(d.messages)}catch{setMessages([])}setModal('chat')}
- async function sendMessage(e){e.preventDefault();if(!messageText.trim())return;try{await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body:messageText})});setMessages([...messages,{sender_id:user.id,body:messageText,created_at:new Date().toISOString()}]);setMessageText('');loadConversations()}catch(e){flash(e.message)}}
+ async function sendMessage(e){e.preventDefault();if(!messageText.trim())return;const body=messageText.trim();try{const d=await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body})});const sent=d.message||{sender_id:user.id,receiver_id:selected.user_id,body,created_at:new Date().toISOString()};setMessages(prev=>[...prev,sent]);setConversations(prev=>{const existing=prev.find(c=>c.other_user_id===selected.user_id);const updated={other_user_id:selected.user_id,other_name:existing?.other_name||selected.owner_name||'Thành viên RoomMate',last_message:sent.body,last_sender_id:user.id,updated_at:sent.created_at,unread_count:existing?.unread_count||0};return [updated,...prev.filter(c=>c.other_user_id!==selected.user_id)].sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at))});setMessageText('')}catch(e){flash(e.message)}}
  const districts=['Tất cả khu vực','Bình Thạnh','Gò Vấp','Thủ Đức','Quận 1','Quận 3','Tân Bình','Phú Nhuận','Quận 7'];
  return <div className="min-h-screen bg-[#f7f8f6] text-slate-800">
  <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/90 backdrop-blur"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4">
