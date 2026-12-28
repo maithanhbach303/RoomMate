@@ -25,6 +25,7 @@ import {
   Zap
 } from 'lucide-react';
 import ListingStatusBadge from '../components/ListingStatusBadge';
+import PhoneVerificationBadge from '../components/auth/PhoneVerificationBadge';
 import { apiCall } from '../lib/api';
 import { buildFullAddress, formatDate, money } from '../lib/constants';
 
@@ -367,6 +368,11 @@ export default function ListingDetailPage({
                 <p className="text-xs text-slate-500">
                   Chủ trọ{item.owner_joined_at ? ` · Tham gia ${formatDate(item.owner_joined_at)}` : ''}
                 </p>
+                {item.owner_phone_verified && (
+                  <div className="mt-1">
+                    <PhoneVerificationBadge status="verified" size="xs" />
+                  </div>
+                )}
               </div>
             </div>
 

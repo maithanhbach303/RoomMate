@@ -141,6 +141,34 @@ export function attachSocketServer(httpServer, { db, jwtSecret, clientOrigins = 
       }
 
       try {
+        // Require phone verification only when initiating a brand-new conversation via receiver_id
+        if (!payload.conversation_id && payload.receiver_id && payload.receiver_id !== userId) {
+          const [userA, userB] =
+            userId < payload.receiver_id
+              ? [userId, payload.receiver_id]
+              : [payload.receiver_id, userId];
+          const { data: existingConv } = await db
+            .from('conversations')
+            .select('id')
+            .eq('user_a_id', userA)
+            .eq('user_b_id', userB)
+            .maybeSingle();
+          if (!existingConv) {
+            const { data: senderUser } = await db
+              .from('users')
+              .select('phone_verified')
+              .eq('id', userId)
+              .maybeSingle();
+            if (!senderUser?.phone_verified) {
+              return ack?.({
+                ok: false,
+                code: 'PHONE_VERIFICATION_REQUIRED',
+                error: 'Vui lòng xác minh số điện thoại bằng mã OTP trước khi bắt đầu cuộc trò chuyện mới.'
+              });
+            }
+          }
+        }
+
         const result = await persistMessage(db, {
           senderId: userId,
           conversationId: payload.conversation_id || null,

@@ -20,7 +20,11 @@ export async function apiCall(path, opts = {}) {
   if (!res.ok) {
     const err = new Error(data.error || `Yêu cầu thất bại (${res.status}).`);
     err.status = res.status;
+    err.code = data.code;
     err.errors = data.errors;
+    err.retry_after = data.retry_after;
+    err.remaining_attempts = data.remaining_attempts;
+    err.locked = data.locked;
     throw err;
   }
   return data;

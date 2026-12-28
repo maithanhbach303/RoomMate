@@ -22,6 +22,9 @@ import {
   X
 } from 'lucide-react';
 import ListingCard from './components/ListingCard';
+import PhoneVerificationBadge from './components/auth/PhoneVerificationBadge';
+import PhoneVerificationModal from './components/auth/PhoneVerificationModal';
+import RegisterForm from './components/auth/RegisterForm';
 import { useSocket } from './hooks/useSocket';
 import { apiCall, getToken, setToken } from './lib/api';
 import { DISTRICTS_BY_PROVINCE, PROPERTY_TYPES } from './lib/constants';
@@ -70,6 +73,8 @@ function App() {
     habits: ''
   });
   const [busy, setBusy] = useState(false);
+  const [phoneModalOpen, setPhoneModalOpen] = useState(false);
+  const [phoneModalReason, setPhoneModalReason] = useState('');
 
   // Home discovery state (real Supabase data, NO hardcoded demo fallback)
   const [items, setItems] = useState([]);
@@ -209,6 +214,48 @@ function App() {
   function openLoginModal(nextPath = '') {
     setPendingRouteAfterAuth(nextPath);
     setModal('login');
+  }
+
+  function openPhoneVerification(reason = '') {
+    if (!user) {
+      openLoginModal();
+      return;
+    }
+    setPhoneModalReason(reason);
+    setPhoneModalOpen(true);
+  }
+
+  function handleRegisterSuccess(data) {
+    setToken(data.token);
+    setUser(data.user);
+    setModal('');
+    notify('Đăng ký và xác minh số điện thoại thành công!', 'success');
+    if (pendingRouteAfterAuth) {
+      const target = pendingRouteAfterAuth;
+      setPendingRouteAfterAuth('');
+      navigate(target);
+    }
+  }
+
+  function handlePhoneVerified(info) {
+    setUser(prev =>
+      prev
+        ? {
+            ...prev,
+            phone_number_masked: info.phone_number_masked,
+            phone_verified: true,
+            phone_verified_at: info.phone_verified_at
+          }
+        : prev
+    );
+    setProfile(prev => ({
+      ...prev,
+      phone_number_masked: info.phone_number_masked,
+      phone_verified: true,
+      phone_verified_at: info.phone_verified_at
+    }));
+    setPhoneModalReason('');
+    notify('Xác minh số điện thoại thành công!', 'success');
   }
 
   async function submitAuth(e) {
@@ -549,6 +596,7 @@ function App() {
           <CreateListingPage
             user={user}
             onRequireLogin={() => openLoginModal('/landlord/create-listing')}
+            onRequirePhoneVerification={openPhoneVerification}
             onNavigate={navigate}
             onNotify={notify}
           />
@@ -557,6 +605,7 @@ function App() {
             listingId={route.id}
             user={user}
             onRequireLogin={() => openLoginModal(`/landlord/listings/${route.id}/edit`)}
+            onRequirePhoneVerification={openPhoneVerification}
             onNavigate={navigate}
             onNotify={notify}
           />
@@ -591,6 +640,7 @@ function App() {
               }
             }}
             onRequireLogin={() => openLoginModal('/messages')}
+            onRequirePhoneVerification={openPhoneVerification}
             onNotify={notify}
           />
         ) : route.name === 'how' || route.name === 'safety' ? (
@@ -988,19 +1038,8 @@ function App() {
               </button>
             </div>
 
-            {['login', 'register'].includes(modal) && (
+            {modal === 'login' && (
               <form onSubmit={submitAuth} className="space-y-4">
-                {modal === 'register' && (
-                  <Field label="Họ và tên">
-                    <input
-                      required
-                      value={authForm.name}
-                      onChange={e => setAuthForm({ ...authForm, name: e.target.value })}
-                      placeholder="Tên hiển thị"
-                      className="input"
-                    />
-                  </Field>
-                )}
                 <Field label="Email">
                   <input
                     required
@@ -1026,30 +1065,65 @@ function App() {
                   disabled={busy}
                   className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white hover:bg-brand-700 disabled:opacity-50"
                 >
-                  {busy
-                    ? 'Đang xử lý...'
-                    : modal === 'login'
-                      ? 'Đăng nhập'
-                      : 'Tạo tài khoản'}
+                  {busy ? 'Đang xử lý...' : 'Đăng nhập'}
                 </button>
                 <p className="text-center text-sm text-slate-500">
-                  {modal === 'login' ? 'Chưa có tài khoản?' : 'Đã có tài khoản?'}{' '}
+                  Chưa có tài khoản?{' '}
                   <button
                     type="button"
-                    onClick={() => setModal(modal === 'login' ? 'register' : 'login')}
+                    onClick={() => setModal('register')}
                     className="font-bold text-brand-700"
                   >
-                    {modal === 'login' ? 'Đăng ký' : 'Đăng nhập'}
+                    Đăng ký
                   </button>
                 </p>
               </form>
             )}
 
+            {modal === 'register' && (
+              <RegisterForm
+                onSuccess={handleRegisterSuccess}
+                onSwitchToLogin={() => setModal('login')}
+              />
+            )}
+
             {modal === 'profile' && (
               <form onSubmit={saveProfile} className="space-y-4">
+                {/* Phone verification section */}
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                        Số điện thoại
+                      </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-extrabold text-slate-900">
+                          {user?.phone_number_masked || profile.phone_number_masked || 'Chưa liên kết'}
+                        </span>
+                        <PhoneVerificationBadge
+                          status={Boolean(user?.phone_verified || profile.phone_verified)}
+                          size="xs"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openPhoneVerification(
+                          user?.phone_verified
+                            ? 'Nhập số điện thoại mới để xác minh bằng SMS OTP.'
+                            : 'Xác minh số điện thoại để đăng tin công khai và bắt đầu cuộc trò chuyện mới.'
+                        )
+                      }
+                      className="rounded-xl border border-brand-200 bg-white px-3.5 py-2 text-xs font-bold text-brand-700 hover:bg-brand-50"
+                    >
+                      {user?.phone_verified ? 'Đổi số điện thoại' : 'Xác minh ngay'}
+                    </button>
+                  </div>
+                </div>
+
                 {[
                   ['name', 'Họ và tên'],
-                  ['phone', 'Số điện thoại'],
                   ['occupation', 'Nghề nghiệp'],
                   ['gender', 'Giới tính'],
                   ['habits', 'Thói quen sinh hoạt']
@@ -1138,6 +1212,17 @@ function App() {
           </div>
         </div>
       )}
+      {/* Phone Verification Modal (for existing accounts & policy prompts) */}
+      <PhoneVerificationModal
+        open={phoneModalOpen}
+        user={user}
+        reason={phoneModalReason}
+        onClose={() => {
+          setPhoneModalOpen(false);
+          setPhoneModalReason('');
+        }}
+        onVerified={handlePhoneVerified}
+      />
     </div>
   );
 }

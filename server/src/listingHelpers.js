@@ -469,7 +469,8 @@ export function formatListingsResponse(rows = [], { viewerId = null, includeCont
       images: formattedImages,
       cover_image: formattedImages[0]?.url || '',
       owner_name: users?.name || rest.contact_name || 'Chủ trọ RoomMate',
-      owner_joined_at: users?.created_at || null
+      owner_joined_at: users?.created_at || null,
+      owner_phone_verified: Boolean(users?.phone_verified)
     };
   });
 }

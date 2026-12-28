@@ -6,6 +6,25 @@ create table if not exists public.users (
   name text not null,
   email text not null unique,
   password_hash text not null,
+  phone_number text check (phone_number is null or phone_number ~ '^\+[1-9][0-9]{7,14}$'),
+  phone_verified boolean not null default false,
+  phone_verified_at timestamptz,
+  created_at timestamptz not null default now(),
+  constraint users_phone_verified_requires_number_check check (not phone_verified or phone_number is not null)
+);
+
+create table if not exists public.phone_verification_sessions (
+  id uuid primary key default gen_random_uuid(),
+  phone_number text not null check (phone_number ~ '^\+[1-9][0-9]{7,14}$'),
+  purpose text not null check (purpose in ('register', 'update_phone')),
+  user_id uuid references public.users(id) on delete cascade,
+  status text not null default 'PENDING' check (status in ('PENDING', 'VERIFIED', 'EXPIRED', 'LOCKED', 'CONSUMED')),
+  attempts integer not null default 0 check (attempts >= 0),
+  max_attempts integer not null default 5 check (max_attempts >= 1),
+  resend_count integer not null default 0 check (resend_count >= 0),
+  last_sent_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  ip_address text not null default '',
   created_at timestamptz not null default now()
 );
 
@@ -190,6 +209,10 @@ $$;
 revoke all on function public.increment_listing_views(uuid) from public, anon, authenticated;
 grant execute on function public.increment_listing_views(uuid) to service_role;
 
+create unique index if not exists users_phone_number_uidx on public.users(phone_number) where phone_number is not null;
+create index if not exists phone_verif_phone_purpose_idx on public.phone_verification_sessions(phone_number, purpose, created_at desc);
+create index if not exists phone_verif_user_idx on public.phone_verification_sessions(user_id, created_at desc);
+create index if not exists phone_verif_expires_idx on public.phone_verification_sessions(expires_at);
 create index if not exists listings_search_idx on public.listings(city, district, price);
 create index if not exists listings_created_idx on public.listings(created_at desc);
 create index if not exists listings_status_created_idx on public.listings(status, created_at desc);
@@ -208,6 +231,7 @@ create index if not exists messages_receiver_created_idx on public.messages(rece
 -- API accesses tables only from the Express server using the service-role key.
 -- Keep RLS enabled and deny anon/authenticated access; service_role bypasses RLS.
 alter table public.users enable row level security;
+alter table public.phone_verification_sessions enable row level security;
 alter table public.profiles enable row level security;
 alter table public.listings enable row level security;
 alter table public.favorites enable row level security;

@@ -38,6 +38,7 @@ export default function CreateListingPage({
   listingId = null,
   user,
   onRequireLogin,
+  onRequirePhoneVerification,
   onNavigate,
   onNotify
 }) {
@@ -200,7 +201,11 @@ export default function CreateListingPage({
 
       onNavigate('/landlord/listings');
     } catch (err) {
-      onNotify?.(err.message || 'Không thể lưu tin đăng.', 'error');
+      if (err.code === 'PHONE_VERIFICATION_REQUIRED' && onRequirePhoneVerification) {
+        onRequirePhoneVerification(err.message);
+      } else {
+        onNotify?.(err.message || 'Không thể lưu tin đăng.', 'error');
+      }
     } finally {
       setBusy(false);
       setBusyAction('');

@@ -42,7 +42,14 @@ function sortConversations(list) {
 /**
  * Full real-time chat state manager backed by Socket.IO + REST API.
  */
-export function useChat({ user, socket, connected, reconnectCount = 0, initialPartnerId = null }) {
+export function useChat({
+  user,
+  socket,
+  connected,
+  reconnectCount = 0,
+  initialPartnerId = null,
+  onRequirePhoneVerification
+}) {
   const [conversations, setConversations] = useState([]);
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -181,11 +188,15 @@ export function useChat({ user, socket, connected, reconnectCount = 0, initialPa
         setActiveConversationId(conv.id);
         return conv;
       } catch (err) {
-        setError(err.message || 'Không thể bắt đầu cuộc trò chuyện.');
+        if (err.code === 'PHONE_VERIFICATION_REQUIRED' && onRequirePhoneVerification) {
+          onRequirePhoneVerification(err.message);
+        } else {
+          setError(err.message || 'Không thể bắt đầu cuộc trò chuyện.');
+        }
         return null;
       }
     },
-    [user?.id]
+    [user?.id, onRequirePhoneVerification]
   );
 
   // Initial conversations fetch + optional partner query auto-open
