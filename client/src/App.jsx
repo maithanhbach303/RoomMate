@@ -22,6 +22,7 @@ import {
   X
 } from 'lucide-react';
 import ListingCard from './components/ListingCard';
+import { useSocket } from './hooks/useSocket';
 import { apiCall, getToken, setToken } from './lib/api';
 import { DISTRICTS_BY_PROVINCE, PROPERTY_TYPES } from './lib/constants';
 import CreateListingPage from './pages/CreateListingPage';
@@ -51,6 +52,7 @@ function parseRoute(pathname) {
 
 function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [search, setSearch] = useState(() => window.location.search);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // Auth & user
@@ -93,6 +95,14 @@ function App() {
   const [messages, setMessages] = useState([]);
   const [messageText, setMessageText] = useState('');
 
+  // Single shared Socket.IO connection for the logged-in user
+  const {
+    socket,
+    status: socketStatus,
+    connected: socketConnected,
+    reconnectCount
+  } = useSocket(user);
+
   // Toast notifications
   const [toast, setToast] = useState(null); // { text, type: 'success' | 'error' }
 
@@ -104,15 +114,22 @@ function App() {
 
   const navigate = useCallback(path => {
     setMobileMenuOpen(false);
-    if (window.location.pathname !== path) {
-      window.history.pushState({}, '', path);
+    const [nextPathname, rawQuery = ''] = String(path || '/').split('?');
+    const nextSearch = rawQuery ? `?${rawQuery}` : '';
+    const full = `${nextPathname || '/'}${nextSearch}`;
+    if (`${window.location.pathname}${window.location.search}` !== full) {
+      window.history.pushState({}, '', full);
     }
-    setPathname(path);
+    setPathname(nextPathname || '/');
+    setSearch(nextSearch);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
   useEffect(() => {
-    const onPop = () => setPathname(window.location.pathname);
+    const onPop = () => {
+      setPathname(window.location.pathname);
+      setSearch(window.location.search);
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
@@ -279,7 +296,7 @@ function App() {
 
   async function handleOpenChat(item) {
     if (!user) {
-      openLoginModal();
+      openLoginModal(`/messages?partner=${item.landlord_id || item.user_id}`);
       return;
     }
     const ownerId = item.landlord_id || item.user_id;
@@ -287,18 +304,7 @@ function App() {
       notify('Đây là tin đăng của bạn.', 'error');
       return;
     }
-    setChatTarget({
-      user_id: ownerId,
-      owner_name: item.contact_name || item.owner_name || 'Chủ trọ RoomMate',
-      title: item.title
-    });
-    setModal('chat');
-    try {
-      const data = await apiCall(`/messages/${ownerId}`);
-      setMessages(data.messages || []);
-    } catch {
-      setMessages([]);
-    }
+    navigate(`/messages?partner=${ownerId}`);
   }
 
   async function handleSendMessage(e) {
@@ -573,6 +579,17 @@ function App() {
         ) : route.name === 'messages' ? (
           <MessagesPage
             user={user}
+            socket={socket}
+            connected={socketConnected}
+            connectionStatus={socketStatus}
+            reconnectCount={reconnectCount}
+            initialPartnerId={new URLSearchParams(search).get('partner')}
+            onClearInitialPartner={() => {
+              if (window.location.search) {
+                window.history.replaceState({}, '', '/messages');
+                setSearch('');
+              }
+            }}
             onRequireLogin={() => openLoginModal('/messages')}
             onNotify={notify}
           />

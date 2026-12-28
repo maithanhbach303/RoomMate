@@ -73,14 +73,81 @@ create table if not exists public.favorites (
   primary key (user_id, listing_id)
 );
 
+create table if not exists public.conversations (
+  id uuid primary key default gen_random_uuid(),
+  user_a_id uuid not null references public.users(id) on delete cascade,
+  user_b_id uuid not null references public.users(id) on delete cascade,
+  last_message_id uuid,
+  last_message_body text not null default '',
+  last_message_sender_id uuid references public.users(id) on delete set null,
+  last_message_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint conversations_ordered_pair check (user_a_id < user_b_id),
+  constraint conversations_unique_pair unique (user_a_id, user_b_id)
+);
+
+create table if not exists public.conversation_participants (
+  conversation_id uuid not null references public.conversations(id) on delete cascade,
+  user_id uuid not null references public.users(id) on delete cascade,
+  last_read_message_id uuid,
+  last_read_at timestamptz,
+  joined_at timestamptz not null default now(),
+  primary key (conversation_id, user_id)
+);
+
 create table if not exists public.messages (
   id uuid primary key default gen_random_uuid(),
+  conversation_id uuid references public.conversations(id) on delete cascade,
   sender_id uuid not null references public.users(id) on delete cascade,
   receiver_id uuid not null references public.users(id) on delete cascade,
   body text not null check (char_length(body) between 1 and 2000),
+  status text not null default 'SENT' check (status in ('SENT', 'DELIVERED', 'READ')),
+  delivered_at timestamptz,
+  read_at timestamptz,
+  client_temp_id text,
   created_at timestamptz not null default now(),
   constraint messages_not_self check (sender_id <> receiver_id)
 );
+
+create or replace function public.get_or_create_conversation(user_one uuid, user_two uuid)
+returns public.conversations
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  first_id uuid;
+  second_id uuid;
+  conv public.conversations;
+begin
+  if user_one is null or user_two is null then
+    raise exception 'Both participant IDs are required';
+  end if;
+  if user_one = user_two then
+    raise exception 'Cannot create a conversation with yourself';
+  end if;
+  if user_one < user_two then
+    first_id := user_one;
+    second_id := user_two;
+  else
+    first_id := user_two;
+    second_id := user_one;
+  end if;
+  insert into public.conversations (user_a_id, user_b_id)
+  values (first_id, second_id)
+  on conflict (user_a_id, user_b_id) do update
+    set updated_at = public.conversations.updated_at
+  returning * into conv;
+  insert into public.conversation_participants (conversation_id, user_id)
+  values (conv.id, first_id), (conv.id, second_id)
+  on conflict (conversation_id, user_id) do nothing;
+  return conv;
+end;
+$$;
+
+revoke all on function public.get_or_create_conversation(uuid, uuid) from public, anon, authenticated;
+grant execute on function public.get_or_create_conversation(uuid, uuid) to service_role;
 
 create or replace function public.set_listings_metadata()
 returns trigger
@@ -130,6 +197,11 @@ create index if not exists listings_landlord_status_idx on public.listings(landl
 create index if not exists listings_province_district_price_idx on public.listings(province, district, price);
 create index if not exists listings_property_type_idx on public.listings(property_type);
 create index if not exists favorites_user_idx on public.favorites(user_id, created_at desc);
+create index if not exists conversations_last_msg_idx on public.conversations(last_message_at desc nulls last, updated_at desc);
+create index if not exists conversation_participants_user_idx on public.conversation_participants(user_id, conversation_id);
+create index if not exists messages_conv_created_idx on public.messages(conversation_id, created_at desc);
+create index if not exists messages_unread_idx on public.messages(conversation_id, receiver_id, status) where status <> 'READ';
+create unique index if not exists messages_sender_client_temp_uidx on public.messages(sender_id, client_temp_id) where client_temp_id is not null;
 create index if not exists messages_pair_created_idx on public.messages(sender_id, receiver_id, created_at);
 create index if not exists messages_receiver_created_idx on public.messages(receiver_id, created_at desc);
 
@@ -139,6 +211,8 @@ alter table public.users enable row level security;
 alter table public.profiles enable row level security;
 alter table public.listings enable row level security;
 alter table public.favorites enable row level security;
+alter table public.conversations enable row level security;
+alter table public.conversation_participants enable row level security;
 alter table public.messages enable row level security;
 
 -- No policies are intentionally created for anon/authenticated roles.

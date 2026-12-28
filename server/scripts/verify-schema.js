@@ -86,9 +86,44 @@ async function run() {
     }
   }
 
+  // 3b. Check real-time chat tables and extended message columns
+  const { error: convErr } = await db
+    .from('conversations')
+    .select('id,user_a_id,user_b_id,last_message_body,last_message_at')
+    .limit(1);
+  if (convErr) {
+    console.error('❌ Bảng public.conversations chưa sẵn sàng:', convErr.message);
+    hasError = true;
+  } else {
+    console.log('✅ Bảng public.conversations: sẵn sàng.');
+  }
+
+  const { error: partErr } = await db
+    .from('conversation_participants')
+    .select('conversation_id,user_id,last_read_at')
+    .limit(1);
+  if (partErr) {
+    console.error('❌ Bảng public.conversation_participants chưa sẵn sàng:', partErr.message);
+    hasError = true;
+  } else {
+    console.log('✅ Bảng public.conversation_participants: sẵn sàng.');
+  }
+
+  const { error: msgExtErr } = await db
+    .from('messages')
+    .select('id,conversation_id,status,delivered_at,read_at,client_temp_id')
+    .limit(1);
+  if (msgExtErr) {
+    console.error('❌ Cột real-time chat trên public.messages chưa đủ:', msgExtErr.message);
+    hasError = true;
+  } else {
+    console.log('✅ Bảng public.messages: đủ cột trạng thái real-time.');
+  }
+
   if (hasError) {
-    console.log('\n👉 Hãy chạy file sau trong Supabase Dashboard → SQL Editor:');
-    console.log('   supabase/migrations/20261222_landlord_listings.sql');
+    console.log('\n👉 Hãy chạy các file migration trong Supabase Dashboard → SQL Editor:');
+    console.log('   - supabase/migrations/20261222_landlord_listings.sql');
+    console.log('   - supabase/migrations/20261227_realtime_chat.sql');
     process.exit(1);
   }
 

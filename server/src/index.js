@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import http from 'node:http';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -8,6 +9,15 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import db from './db.js';
 import { auth, optionalAuth } from './middleware.js';
+import { attachSocketServer } from './chat/socketServer.js';
+import {
+  getConversationMessages,
+  getOrCreateConversation,
+  listConversations,
+  markMessagesDelivered,
+  markMessagesRead,
+  persistMessage
+} from './chat/chatService.js';
 import {
   deleteFromCloudinary,
   isCloudinaryConfigured,
@@ -28,9 +38,14 @@ import {
 } from './listingHelpers.js';
 
 const app = express();
+const server = http.createServer(app);
 const PORT = process.env.PORT || 4000;
 const SECRET = process.env.JWT_SECRET;
 const AUTO_APPROVE_LISTINGS = process.env.AUTO_APPROVE_LISTINGS !== 'false';
+const CLIENT_ORIGINS = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
 
 if (!SECRET || SECRET.length < 32) {
   throw new Error('JWT_SECRET must contain at least 32 characters.');
@@ -39,16 +54,20 @@ if (!SECRET || SECRET.length < 32) {
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(
   cors({
-    origin: (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
-      .split(',')
-      .map(s => s.trim())
-      .filter(Boolean),
+    origin: CLIENT_ORIGINS,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization']
   })
 );
 app.use(express.json({ limit: '1mb' }));
 app.use(morgan('dev'));
+
+// Initialize Socket.IO on the same HTTP server using existing JWT secret
+const socketCtx = attachSocketServer(server, {
+  db,
+  jwtSecret: SECRET,
+  clientOrigins: CLIENT_ORIGINS
+});
 
 const fail = (res, error, status = 500, extra = {}) =>
   res.status(status).json({ error, ...extra });
@@ -959,46 +978,123 @@ app.put('/api/profile/me', auth, async (req, res) => {
   return res.json({ ok: true });
 });
 
-// ==================== MESSAGES ====================
-app.get('/api/messages', auth, async (req, res) => {
-  const { data, error } = await db
-    .from('messages')
-    .select('id,sender_id,receiver_id,body,created_at')
-    .or(`sender_id.eq.${req.user.id},receiver_id.eq.${req.user.id}`)
-    .order('created_at', { ascending: false })
-    .limit(200);
+// ==================== CONVERSATIONS & REAL-TIME MESSAGES ====================
+app.get('/api/conversations', auth, async (req, res) => {
+  try {
+    const conversations = await listConversations(db, req.user.id, {
+      isOnlineFn: socketCtx.isOnline
+    });
+    return res.json({ conversations });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải danh sách hội thoại.', err.status || 500);
+  }
+});
 
-  if (error) return fail(res, 'Không thể tải danh sách hội thoại.');
+app.post('/api/conversations', auth, async (req, res) => {
+  const partnerId = req.body?.partner_id || req.body?.receiver_id;
+  try {
+    const { conversation, partner } = await getOrCreateConversation(db, req.user.id, partnerId);
+    const list = await listConversations(db, req.user.id, { isOnlineFn: socketCtx.isOnline });
+    const summary = list.find(c => c.id === conversation.id) || {
+      id: conversation.id,
+      partner_id: partner.id,
+      partner_name: partner.name,
+      last_message: conversation.last_message_body || '',
+      last_sender_id: conversation.last_message_sender_id || null,
+      last_at: conversation.last_message_at || conversation.created_at,
+      unread_count: 0,
+      online: socketCtx.isOnline(partner.id)
+    };
+    return res.status(200).json({ conversation: summary });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tạo cuộc trò chuyện.', err.status || 500);
+  }
+});
 
-  const threads = new Map();
-  for (const msg of data || []) {
-    const partnerId = msg.sender_id === req.user.id ? msg.receiver_id : msg.sender_id;
-    if (!threads.has(partnerId)) {
-      threads.set(partnerId, {
-        partner_id: partnerId,
-        last_message: msg.body,
-        last_sender_id: msg.sender_id,
-        last_at: msg.created_at
+app.get('/api/conversations/:conversationId/messages', auth, async (req, res) => {
+  try {
+    const result = await getConversationMessages(db, req.params.conversationId, req.user.id, {
+      before: req.query.before || '',
+      limit: req.query.limit || 30
+    });
+    return res.json({
+      messages: result.messages,
+      has_more: result.hasMore,
+      next_before: result.nextBefore
+    });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải lịch sử tin nhắn.', err.status || 500);
+  }
+});
+
+app.post('/api/conversations/:conversationId/read', auth, async (req, res) => {
+  try {
+    const result = await markMessagesRead(db, {
+      conversationId: req.params.conversationId,
+      readerId: req.user.id
+    });
+    if (result.messageIds.length > 0 && result.senderId) {
+      socketCtx.io.to(`user:${result.senderId}`).emit('message:read', {
+        conversation_id: result.conversationId,
+        reader_id: req.user.id,
+        message_ids: result.messageIds,
+        read_at: result.readAt
       });
     }
+    socketCtx.io.to(`user:${req.user.id}`).emit('conversation:read', {
+      conversation_id: result.conversationId,
+      reader_id: req.user.id,
+      read_at: result.readAt
+    });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể đánh dấu đã xem.', err.status || 500);
   }
+});
 
-  const partnerIds = [...threads.keys()];
-  let usersById = new Map();
-  if (partnerIds.length > 0) {
-    const { data: users } = await db
-      .from('users')
-      .select('id,name')
-      .in('id', partnerIds);
-    usersById = new Map((users || []).map(u => [u.id, u.name]));
+// Legacy-compatible REST message endpoints (backed by the same chatService + Socket.IO)
+app.get('/api/messages', auth, async (req, res) => {
+  try {
+    const conversations = await listConversations(db, req.user.id, {
+      isOnlineFn: socketCtx.isOnline
+    });
+    return res.json({ conversations });
+  } catch {
+    const { data, error } = await db
+      .from('messages')
+      .select('id,sender_id,receiver_id,body,created_at')
+      .or(`sender_id.eq.${req.user.id},receiver_id.eq.${req.user.id}`)
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (error) return fail(res, 'Không thể tải danh sách hội thoại.');
+
+    const threads = new Map();
+    for (const msg of data || []) {
+      const partnerId = msg.sender_id === req.user.id ? msg.receiver_id : msg.sender_id;
+      if (!threads.has(partnerId)) {
+        threads.set(partnerId, {
+          partner_id: partnerId,
+          last_message: msg.body,
+          last_sender_id: msg.sender_id,
+          last_at: msg.created_at,
+          unread_count: 0,
+          online: socketCtx.isOnline(partnerId)
+        });
+      }
+    }
+    const partnerIds = [...threads.keys()];
+    let usersById = new Map();
+    if (partnerIds.length > 0) {
+      const { data: users } = await db.from('users').select('id,name').in('id', partnerIds);
+      usersById = new Map((users || []).map(u => [u.id, u.name]));
+    }
+    return res.json({
+      conversations: [...threads.values()].map(t => ({
+        ...t,
+        partner_name: usersById.get(t.partner_id) || 'Thành viên RoomMate'
+      }))
+    });
   }
-
-  const conversations = [...threads.values()].map(t => ({
-    ...t,
-    partner_name: usersById.get(t.partner_id) || 'Thành viên RoomMate'
-  }));
-
-  return res.json({ conversations });
 });
 
 app.get('/api/messages/:userId', auth, async (req, res) => {
@@ -1017,24 +1113,49 @@ app.get('/api/messages/:userId', auth, async (req, res) => {
 });
 
 app.post('/api/messages', auth, async (req, res) => {
-  const { receiver_id, body } = req.body || {};
-  if (!receiver_id || !isValidUuid(receiver_id) || !body?.trim() || body.length > 2000) {
-    return fail(res, 'Nội dung tin nhắn không hợp lệ.', 400);
-  }
-  if (receiver_id === req.user.id) {
-    return fail(res, 'Bạn không thể nhắn tin cho chính mình.', 400);
-  }
-  const { data: receiver, error: lookupError } = await getUser(receiver_id);
-  if (lookupError) return fail(res, 'Không thể kiểm tra người nhận.');
-  if (!receiver) return fail(res, 'Người nhận không tồn tại.', 404);
+  const { conversation_id, receiver_id, body, client_temp_id } = req.body || {};
+  try {
+    const result = await persistMessage(db, {
+      senderId: req.user.id,
+      conversationId: conversation_id || null,
+      receiverId: receiver_id || null,
+      body,
+      clientTempId: client_temp_id || null
+    });
 
-  const { data: message, error } = await db
-    .from('messages')
-    .insert({ sender_id: req.user.id, receiver_id, body: body.trim() })
-    .select()
-    .single();
-  if (error) return fail(res, 'Không thể gửi tin nhắn.');
-  return res.status(201).json({ message });
+    let { message } = result;
+    const { conversation, receiverId: targetReceiverId, duplicate } = result;
+
+    if (!duplicate) {
+      if (socketCtx.isOnline(targetReceiverId)) {
+        const delivered = await markMessagesDelivered(db, {
+          conversationId: conversation.id,
+          receiverId: targetReceiverId,
+          messageIds: [message.id]
+        });
+        if (delivered.length > 0) {
+          message = { ...message, status: 'DELIVERED', delivered_at: delivered[0].delivered_at };
+        }
+      }
+      socketCtx.io.to(`user:${targetReceiverId}`).emit('message:new', {
+        message,
+        conversation_id: conversation.id
+      });
+      socketCtx.io.to(`user:${req.user.id}`).emit('message:sent', {
+        message,
+        conversation_id: conversation.id,
+        client_temp_id: client_temp_id || null
+      });
+    }
+
+    return res.status(duplicate ? 200 : 201).json({
+      message,
+      conversation_id: conversation.id,
+      duplicate
+    });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi tin nhắn.', err.status || 500);
+  }
 });
 
 app.use((err, _req, res, _next) => {
@@ -1045,4 +1166,4 @@ app.use((err, _req, res, _next) => {
   return fail(res, 'Đã xảy ra lỗi máy chủ.', 500);
 });
 
-app.listen(PORT, () => console.log(`RoomMate API running at http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`RoomMate API & Socket.IO running at http://localhost:${PORT}`));
