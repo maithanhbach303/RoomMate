@@ -80,9 +80,14 @@ function App(){
   catch(err){flash(err.message)}finally{setCryptoBusy(false)}
  }
  async function getPeerKeys(userId){
-  const result=await call('/crypto/keys/'+userId);const keys=result.keys;
+  const result=await call('/crypto/keys/'+userId);
+  const keys=result?.keys;
+  if(!keys?.box_public_key||!keys?.sign_public_key){
+   throw new Error('Tài khoản người nhận chưa có bộ khóa E2EE. Hãy yêu cầu họ đăng nhập và thiết lập mã hóa trước.');
+  }
   const pin=JSON.stringify({box_public_key:keys.box_public_key,sign_public_key:keys.sign_public_key});
-  const pinName='rm_keypin_'+userId;const previous=localStorage.getItem(pinName);
+  const pinName='rm_keypin_'+userId;
+  const previous=localStorage.getItem(pinName);
   if(previous&&previous!==pin)throw new Error('Khóa bảo mật của người này đã thay đổi. Cần xác minh danh tính trước khi tiếp tục.');
   if(!previous)localStorage.setItem(pinName,pin);
   return keys;
@@ -96,7 +101,7 @@ function App(){
     let senderKeys;
     if(m.sender_id===user.id)senderKeys={sign_public_key:cryptoIdentity.signPublicKey};
     else {if(!keyCache.has(m.sender_id))keyCache.set(m.sender_id,getPeerKeys(m.sender_id));senderKeys=await keyCache.get(m.sender_id);}
-    const display_body=await decryptForUser(m.body,m,{...m,current_user_id:user.id},cryptoIdentity,senderKeys.sign_public_key);
+    const display_body=await decryptForUser(m.body,{...m,current_user_id:user.id},cryptoIdentity,senderKeys.sign_public_key);
     return {...m,display_body};
    }catch{return {...m,display_body:'🔒 Không thể giải mã hoặc xác minh tin nhắn'};}
   }));
@@ -144,7 +149,27 @@ function App(){
  function updateSetting(key,value){setSettingsPrefs(prev=>({...prev,[key]:value}))}
  async function saveProfile(e){e.preventDefault();try{await call('/profile/me',{method:'PUT',body:JSON.stringify(profile)});setUser({...user,name:profile.name});setModal('');flash('Đã cập nhật hồ sơ.')}catch(e){flash(e.message)}}
  async function openChat(item){if(!user){setModal('login');return}if(item.user_id===user.id){flash('Đây là tin đăng của bạn.');return}setSelected(item);try{const d=await call('/messages/'+item.user_id);setMessages(await decodeMessages(d.messages||[]))}catch{setMessages([])}setModal('chat')}
- async function sendMessage(e){e.preventDefault();if(!messageText.trim())return;if(!cryptoIdentity){flash('Hãy mở khóa E2EE trước khi gửi tin nhắn.');return}const body=messageText.trim();try{const recipient=await getPeerKeys(selected.user_id);const encryptedBody=await encryptForRecipients(body,user.id,selected.user_id,cryptoIdentity,recipient.keys.box_public_key);const d=await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body:encryptedBody,is_e2ee:true})});const sent={...(d.message||{}),display_body:body,is_e2ee:true};setMessages(prev=>[...prev,sent]);setConversations(prev=>{const existing=prev.find(c=>c.other_user_id===selected.user_id);const updated={other_user_id:selected.user_id,other_name:existing?.other_name||selected.owner_name||'Thành viên RoomMate',last_message:'🔒 Tin nhắn được mã hóa',last_sender_id:user.id,updated_at:sent.created_at||new Date().toISOString(),unread_count:existing?.unread_count||0};return [updated,...prev.filter(c=>c.other_user_id!==selected.user_id)].sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at))});setMessageText('')}catch(e){flash(e.message)}}
+ async function sendMessage(e){
+  e.preventDefault();
+  if(!messageText.trim())return;
+  if(!cryptoIdentity){flash('Hãy mở khóa E2EE trước khi gửi tin nhắn.');return}
+  if(!selected?.user_id){flash('Không tìm thấy người nhận tin nhắn.');return}
+  const body=messageText.trim();
+  try{
+   const recipient=await getPeerKeys(selected.user_id);
+   if(!recipient?.box_public_key)throw new Error('Người nhận chưa thiết lập khóa mã hóa E2EE.');
+   const encryptedBody=await encryptForRecipients(body,user.id,selected.user_id,cryptoIdentity,recipient.box_public_key);
+   const d=await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body:encryptedBody,is_e2ee:true})});
+   const sent={...(d.message||{}),display_body:body,is_e2ee:true};
+   setMessages(prev=>[...prev,sent]);
+   setConversations(prev=>{
+    const existing=prev.find(c=>c.other_user_id===selected.user_id);
+    const updated={other_user_id:selected.user_id,other_name:existing?.other_name||selected.owner_name||'Thành viên RoomMate',last_message:'🔒 Tin nhắn được mã hóa',last_sender_id:user.id,updated_at:sent.created_at||new Date().toISOString(),unread_count:existing?.unread_count||0};
+    return [updated,...prev.filter(c=>c.other_user_id!==selected.user_id)].sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at));
+   });
+   setMessageText('');
+  }catch(e){console.error('[RoomMate Send E2EE]',e);flash(e.message||'Không thể gửi tin nhắn.');}
+ }
  const districts=['Tất cả khu vực','Bình Thạnh','Gò Vấp','Thủ Đức','Quận 1','Quận 3','Tân Bình','Phú Nhuận','Quận 7'];
  return <div className="min-h-screen bg-[#f7f8f6] text-slate-800">
  <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/90 backdrop-blur"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4">
@@ -247,7 +272,7 @@ function App(){
  </section>:<section className="mx-auto max-w-3xl py-20"><p className="font-bold uppercase tracking-widest text-brand-600">RoomMate</p><h1 className="mt-3 text-4xl font-black">{page==='how'?'Cách RoomMate hoạt động':'An toàn khi tìm bạn trọ'}</h1><p className="mt-5 leading-8 text-slate-600">{page==='how'?'Tạo tài khoản, hoàn thiện hồ sơ, tìm tin phù hợp và nhắn tin trực tiếp với người đăng. Khi đã thống nhất, hãy gặp nhau tại nơi công cộng và cùng kiểm tra điều kiện thuê trước khi đặt cọc.':'Không chuyển tiền đặt cọc khi chưa xác minh người cho thuê và nơi ở. Gặp mặt tại địa điểm an toàn, kiểm tra giấy tờ và thỏa thuận bằng văn bản. Không chia sẻ mật khẩu, mã OTP hoặc thông tin nhạy cảm.'}</p><button onClick={()=>setPage('home')} className="mt-8 rounded-xl bg-brand-600 px-5 py-3 font-bold text-white">Quay lại khám phá</button></section>}
  </main>
  <footer className="border-t border-slate-200 bg-white"><div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-8"><div><div className="text-lg font-extrabold">room<span className="text-brand-600">mate.</span></div><p className="mt-1 text-xs text-slate-500">Tìm người hợp, sẻ chia không gian sống.</p></div><p className="text-xs text-slate-400">© 2026 RoomMate. Sản phẩm MVP.</p></div></footer>
- {notice&&<div className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white shadow-xl"><CheckCircle2 size={17} className="text-emerald-300"/>{notice}</div>}
+ {notice&&<div role="status" aria-live="polite" className="pointer-events-none fixed left-1/2 top-5 z-[100] flex w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white shadow-2xl ring-1 ring-white/10"><CheckCircle2 size={17} className="shrink-0 text-emerald-300"/><span>{notice}</span></div>}
  {modal&&<div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm" onMouseDown={e=>{if(e.target===e.currentTarget&&!['e2ee_setup','e2ee_unlock'].includes(modal))setModal('')}}><div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl md:p-8"><div className="mb-6 flex items-start justify-between"><div><p className="text-xs font-extrabold uppercase tracking-widest text-brand-600">RoomMate</p><h2 className="mt-1 text-2xl font-black">{modal==='e2ee_setup'?'Lưu Recovery Key':modal==='e2ee_unlock'?'Mở khóa tin nhắn':modal==='login'?'Chào mừng trở lại':modal==='register'?'Tạo tài khoản':modal==='listing'?'Đăng tin tìm bạn trọ':modal==='profile'?'Hồ sơ của tôi':modal==='chat'?'Trò chuyện':selected?.title||'Chi tiết tin đăng'}</h2></div>{modal!=='e2ee_setup'&&<button type="button" onClick={()=>{setRecoveryInput('');setModal('')}} className="rounded-full p-2 hover:bg-slate-100" aria-label="Đóng cửa sổ mở khóa"><X size={20}/></button>}</div>
  {modal==='e2ee_setup'&&<div className="space-y-4"><div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900"><strong>Hãy lưu Recovery Key ngay bây giờ.</strong> Đây là mã duy nhất giúp khôi phục khóa riêng để đọc tin nhắn E2EE trên thiết bị khác. RoomMate không lưu Recovery Key dạng có thể đọc được và không thể tạo lại nếu bạn làm mất mã.</div><div className="break-all rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-sm font-bold tracking-wide select-all">{recoveryKeyDisplay}</div><div className="grid gap-2 sm:grid-cols-2"><button type="button" onClick={async()=>{try{await navigator.clipboard.writeText(recoveryKeyDisplay);flash('Đã sao chép Recovery Key.')}catch{flash('Không thể tự sao chép. Hãy chọn và sao chép mã thủ công.')}}} className="rounded-xl border border-slate-300 py-3 font-bold">Sao chép Recovery Key</button><button type="button" onClick={downloadRecoveryKey} className="rounded-xl border border-slate-300 py-3 font-bold">Tải Recovery Key (.txt)</button></div><label className="flex items-start gap-3 rounded-xl bg-slate-50 p-3 text-sm leading-6 text-slate-700"><input type="checkbox" checked={recoveryKeyConfirmed} onChange={e=>setRecoveryKeyConfirmed(e.target.checked)} className="mt-1 h-4 w-4 accent-emerald-700"/><span>Tôi đã sao chép hoặc tải xuống Recovery Key và hiểu rằng nếu mất mã, tôi có thể mất quyền truy cập dữ liệu đã mã hóa.</span></label><button type="button" disabled={!recoveryKeyConfirmed} onClick={()=>{setRecoveryKeyDisplay('');setRecoveryKeyConfirmed(false);setModal('');flash('Thiết lập E2EE hoàn tất. Hãy giữ Recovery Key ở nơi an toàn.')}} className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white disabled:cursor-not-allowed disabled:opacity-40">Xác nhận và hoàn tất</button></div>}
  {modal==='e2ee_unlock'&&<form onSubmit={unlockCrypto} className="space-y-4"><p className="text-sm leading-6 text-slate-600">Nhập Recovery Key đã lưu khi thiết lập RoomMate lần đầu để giải mã khóa riêng trên thiết bị này.</p><Field label="Recovery Key"><textarea required rows="3" value={recoveryInput} onChange={e=>setRecoveryInput(e.target.value)} className="input font-mono" placeholder="Dán Recovery Key tại đây"/></Field><button disabled={cryptoBusy} className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white disabled:opacity-50">{cryptoBusy?'Đang mở khóa...':'Mở khóa an toàn'}</button></form>}
