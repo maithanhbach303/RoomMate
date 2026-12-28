@@ -8,12 +8,13 @@
   },
   "dependencies": {
     "@vitejs/plugin-react": "^4.3.4",
+    "libsodium-wrappers": "^0.9.0",
+    "libsodium-wrappers-sumo": "^0.9.0",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "socket.io-client": "^4.8.4",
-    "vite": "^6.0.7",
-    "libsodium-wrappers": "^0.9.0"
+    "vite": "^6.0.7"
   },
   "devDependencies": {
     "autoprefixer": "^10.4.20",
