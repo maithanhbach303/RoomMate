@@ -10,6 +10,50 @@ async function ready() {
   await sodium.ready;
 }
 
+// Lưu private identity trên thiết bị hiện tại: AES-GCM với CryptoKey
+// không extractable được giữ trong IndexedDB (không lưu private key dạng rõ).
+const DEVICE_DB = 'roommate-e2ee-device';
+const DEVICE_STORE = 'identities';
+function openDeviceDb() {
+  return new Promise((resolve, reject) => {
+    if (!globalThis.indexedDB) return reject(new Error('Trình duyệt không hỗ trợ lưu khóa an toàn.'));
+    const request = indexedDB.open(DEVICE_DB, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(DEVICE_STORE);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Không mở được kho khóa thiết bị.'));
+  });
+}
+async function deviceTransaction(mode, operation) {
+  const db = await openDeviceDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DEVICE_STORE, mode);
+    const store = tx.objectStore(DEVICE_STORE);
+    let request;
+    try { request = operation(store); } catch (error) { db.close(); reject(error); return; }
+    tx.oncomplete = () => { db.close(); resolve(request?.result); };
+    tx.onerror = tx.onabort = () => { db.close(); reject(tx.error || request?.error || new Error('Không thể truy cập kho khóa thiết bị.')); };
+  });
+}
+export async function saveDeviceIdentity(accountId, identity) {
+  if (!globalThis.crypto?.subtle) throw new Error('Thiết bị cần HTTPS để lưu khóa E2EE an toàn.');
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = new TextEncoder().encode(JSON.stringify(identity));
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
+  await deviceTransaction('readwrite', store => store.put({ key, iv, ciphertext, boxPublicKey: identity.boxPublicKey, signPublicKey: identity.signPublicKey }, String(accountId)));
+}
+export async function loadDeviceIdentity(accountId, record) {
+  const saved = await deviceTransaction('readonly', store => store.get(String(accountId)));
+  if (!saved || saved.boxPublicKey !== record?.box_public_key || saved.signPublicKey !== record?.sign_public_key) return null;
+  try {
+    const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: saved.iv }, saved.key, saved.ciphertext);
+    return JSON.parse(new TextDecoder().decode(plaintext));
+  } catch { return null; }
+}
+export async function clearDeviceIdentity(accountId) {
+  await deviceTransaction('readwrite', store => store.delete(String(accountId)));
+}
+
 export async function createIdentity() {
   await ready();
 

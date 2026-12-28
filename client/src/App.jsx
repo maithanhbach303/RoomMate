@@ -2,7 +2,7 @@ import React,{useEffect,useMemo,useState}from'react';
 import{Search,MapPin,SlidersHorizontal,Plus,Heart,MessageCircle,UserRound,LogIn,LogOut,Home,ShieldCheck,ArrowRight,X,Menu,CheckCircle2,Send,ChevronDown,Settings as SettingsIcon,Bell,LockKeyhole,Eye,Palette,Database,CircleHelp,ChevronRight,Smartphone,UserCog,Sun,Moon}from'lucide-react';
 import { io } from 'socket.io-client';
 import adminData from './vn.json';
-import { createIdentity, restoreIdentity, encryptForRecipients, decryptForUser } from './crypto.js';
+import { createIdentity, restoreIdentity, saveDeviceIdentity, loadDeviceIdentity, encryptForRecipients, decryptForUser } from './crypto.js';
 const API=(import.meta.env.VITE_API_URL||'/api').replace(/\/$/,'');
 const money=n=>new Intl.NumberFormat('vi-VN').format(n)+'đ';
 const token=()=>localStorage.getItem('rm_token');
@@ -73,8 +73,13 @@ function App(){
    console.info('[RoomMate E2EE] Bước 1: kiểm tra khóa hiện có');
    const d=await call('/crypto/keys/me');
    if(d.keys){
-    console.info('[RoomMate E2EE] Tài khoản đã có khóa, yêu cầu mở khóa bằng Recovery Key đã lưu trước đó.');
-    setCryptoRecord(d.keys);setRecoveryInput('');setModal('e2ee_unlock');return;
+    setCryptoRecord(d.keys);
+    try {
+     const deviceIdentity = await loadDeviceIdentity(account.id, d.keys);
+     if (deviceIdentity) { setCryptoIdentity(deviceIdentity); setModal(current => current === 'e2ee_unlock' ? '' : current); console.info('[RoomMate E2EE] Đã mở khóa bằng khóa được lưu trên thiết bị này.'); return; }
+    } catch (error) { console.warn('[RoomMate E2EE] Không đọc được khóa trên thiết bị:', error); }
+    console.info('[RoomMate E2EE] Thiết bị mới hoặc chưa có khóa cục bộ; cần Recovery Key một lần.');
+    setRecoveryInput('');setModal('e2ee_unlock');return;
    }
    console.info('[RoomMate E2EE] Bước 2: tạo bộ khóa mới');
    const created=await createIdentity();
@@ -82,14 +87,16 @@ function App(){
    console.info('[RoomMate E2EE] Bước 3: lưu bản sao lưu khóa đã mã hóa');
    await call('/crypto/keys',{method:'POST',body:JSON.stringify(created.record)});
    console.info('[RoomMate E2EE] Bước 4: mở cửa sổ lưu Recovery Key');
-   setCryptoIdentity(created.identity);setRecoveryKeyConfirmed(false);setRecoveryKeyDisplay(created.recoveryKey);setModal('e2ee_setup');
+   setCryptoIdentity(created.identity);
+   try { await saveDeviceIdentity(account.id, created.identity); } catch (error) { console.warn('[RoomMate E2EE] Không lưu được khóa trên thiết bị:', error); }
+   setRecoveryKeyConfirmed(false);setRecoveryKeyDisplay(created.recoveryKey);setModal('e2ee_setup');
   })();
   cryptoBootstrapTasks.set(account.id,task);
   try{return await task}catch(error){console.error('[RoomMate E2EE] Thiết lập thất bại:',error);flash('Không thể thiết lập Recovery Key: '+(error?.message||'Lỗi không xác định'));throw error}finally{cryptoBootstrapTasks.delete(account.id)}
  }
  async function unlockCrypto(e){
   e.preventDefault();if(!cryptoRecord)return;setCryptoBusy(true);
-  try{const identity=await restoreIdentity(cryptoRecord,recoveryInput);setCryptoIdentity(identity);setRecoveryInput('');setModal('');flash('Đã mở khóa tin nhắn an toàn trên thiết bị này.');}
+  try{const identity=await restoreIdentity(cryptoRecord,recoveryInput);setCryptoIdentity(identity);try{await saveDeviceIdentity(user.id,identity)}catch(saveError){console.warn('[RoomMate E2EE] Không lưu được khóa trên thiết bị:',saveError);flash('Đã mở khóa, nhưng trình duyệt không lưu được khóa cho lần sau.')}setRecoveryInput('');setModal('');if(!cryptoIdentity)flash('Đã mở khóa E2EE. Thiết bị này sẽ tự mở khóa ở lần đăng nhập sau.');}
   catch(err){flash(err.message)}finally{setCryptoBusy(false)}
  }
  async function getPeerKeys(userId){
