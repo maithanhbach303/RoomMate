@@ -145,8 +145,45 @@ app.put('/api/profile/me',auth,async(req,res)=>{
  if(error)return fail(res,'Không thể lưu hồ sơ.');
  res.json({ok:true});
 });
+
+app.get('/api/conversations',auth,async(req,res)=>{
+ const currentUserId=req.user.id;
+ const {data:rows,error}=await db.from('messages')
+  .select('id,sender_id,receiver_id,body,created_at')
+  .or(`sender_id.eq.${currentUserId},receiver_id.eq.${currentUserId}`)
+  .order('created_at',{ascending:false});
+ if(error)return fail(res,'Không thể tải hộp thư đến.');
+ const latestByUser=new Map();
+ for(const m of (rows||[])){
+  const otherId=m.sender_id===currentUserId?m.receiver_id:m.sender_id;
+  if(!latestByUser.has(otherId))latestByUser.set(otherId,m);
+ }
+ const otherIds=[...latestByUser.keys()];
+ if(!otherIds.length)return res.json({conversations:[]});
+ const [{data:people,error:peopleError},{data:unreadRows,error:unreadError}]=await Promise.all([
+  db.from('users').select('id,name').in('id',otherIds),
+  db.from('messages').select('sender_id').eq('receiver_id',currentUserId).eq('is_read',false).in('sender_id',otherIds)
+ ]);
+ if(peopleError)return fail(res,'Không thể tải thông tin người trò chuyện.');
+ if(unreadError)return fail(res,'Không thể tải số tin nhắn chưa đọc.');
+ const nameById=new Map((people||[]).map(p=>[p.id,p.name]));
+ const unreadByUser=new Map();
+ for(const m of (unreadRows||[]))unreadByUser.set(m.sender_id,(unreadByUser.get(m.sender_id)||0)+1);
+ const conversations=otherIds.map(otherId=>{
+  const m=latestByUser.get(otherId);
+  return {other_user_id:otherId,other_name:nameById.get(otherId)||'Thành viên RoomMate',last_message:m.body,last_sender_id:m.sender_id,updated_at:m.created_at,unread_count:unreadByUser.get(otherId)||0};
+ }).sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at));
+ res.json({conversations});
+});
+app.get('/api/unread-count',auth,async(req,res)=>{
+ const {count,error}=await db.from('messages').select('id',{count:'exact',head:true}).eq('receiver_id',req.user.id).eq('is_read',false);
+ if(error)return fail(res,'Không thể tải số tin nhắn chưa đọc.');
+ res.json({count:count||0});
+});
 app.get('/api/messages/:userId',auth,async(req,res)=>{
  const other=req.params.userId;
+ const {error:readError}=await db.from('messages').update({is_read:true}).eq('sender_id',other).eq('receiver_id',req.user.id).eq('is_read',false);
+ if(readError)return fail(res,'Không thể cập nhật trạng thái đã đọc.');
  const {data,error}=await db.from('messages').select('*').or(`and(sender_id.eq.${req.user.id},receiver_id.eq.${other}),and(sender_id.eq.${other},receiver_id.eq.${req.user.id})`).order('created_at',{ascending:true});
  if(error)return fail(res,'Không thể tải tin nhắn.');
  res.json({messages:data||[]});

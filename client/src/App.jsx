@@ -13,9 +13,23 @@ function App(){
  const [items,setItems]=useState(demo),[query,setQuery]=useState(''),[district,setDistrict]=useState('Tất cả khu vực'),[gender,setGender]=useState('Tất cả'),[budget,setBudget]=useState('all'),[page,setPage]=useState('home');
  const [user,setUser]=useState(null),[modal,setModal]=useState(''),[selected,setSelected]=useState(null),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
  const [authForm,setAuthForm]=useState({name:'',email:'',password:''}),[listing,setListing]=useState({title:'',description:'',city:'TP. Hồ Chí Minh',district:'',price:'',gender_preference:'Không yêu cầu',move_in:'',room_type:'Ở ghép'});
- const [profile,setProfile]=useState({name:'',phone:'',gender:'',occupation:'',bio:'',habits:''}),[messages,setMessages]=useState([]),[messageText,setMessageText]=useState('');
- useEffect(()=>{load();if(token())call('/auth/me').then(d=>setUser(d.user)).catch(()=>localStorage.removeItem('rm_token'))},[]);
+ const [profile,setProfile]=useState({name:'',phone:'',gender:'',occupation:'',bio:'',habits:''}),[messages,setMessages]=useState([]),[messageText,setMessageText]=useState(''),[conversations,setConversations]=useState([]),[inboxBusy,setInboxBusy]=useState(false),[unreadCount,setUnreadCount]=useState(0);
+ useEffect(()=>{load();if(token())call('/auth/me').then(d=>{setUser(d.user);call('/unread-count').then(x=>setUnreadCount(x.count||0)).catch(()=>{});}).catch(()=>localStorage.removeItem('rm_token'))},[]);
+ useEffect(()=>{if(!user)return;const timer=setInterval(()=>{call('/unread-count').then(d=>setUnreadCount(d.count||0)).catch(()=>{});if(page==='inbox')loadConversations()},10000);return()=>clearInterval(timer)},[user?.id,page]);
  async function load(){try{const d=await call('/listings');setItems(d.items)}catch{}}
+ async function loadConversations(){
+  if(!user)return;
+  setInboxBusy(true);
+  try{const d=await call('/conversations');setConversations(d.conversations||[]);const u=await call('/unread-count');setUnreadCount(u.count||0)}
+  catch(e){flash(e.message)}
+  finally{setInboxBusy(false)}
+ }
+ async function openConversation(c){
+  setSelected({user_id:c.other_user_id,owner_name:c.other_name,title:c.listing_title||'Cuộc trò chuyện'});
+  try{const d=await call('/messages/'+c.other_user_id);setMessages(d.messages||[]);const u=await call('/unread-count');setUnreadCount(u.count||0);loadConversations()}
+  catch(e){setMessages([]);flash(e.message)}
+ }
+
  const filtered=useMemo(()=>items.filter(x=>(`${x.title} ${x.description} ${x.district} ${x.city}`).toLowerCase().includes(query.toLowerCase())&&(district==='Tất cả khu vực'||x.district===district)&&(gender==='Tất cả'||x.gender_preference===gender||x.gender_preference==='Không yêu cầu')&&(budget==='all'||(budget==='under2'?x.price<2000000:budget==='2to3'?x.price>=2000000&&x.price<=3000000:x.price>3000000))),[items,query,district,gender,budget]);
  function flash(s){setNotice(s);setTimeout(()=>setNotice(''),3200)}
  async function submitAuth(e){e.preventDefault();setBusy(true);try{const d=await call('/auth/'+modal,{method:'POST',body:JSON.stringify(authForm)});localStorage.setItem('rm_token',d.token);setUser(d.user);setModal('');flash('Chào mừng bạn đến với RoomMate!')}catch(e){flash(e.message)}finally{setBusy(false)}}
@@ -23,13 +37,13 @@ function App(){
  async function openProfile(){if(!user){setModal('login');return}try{const d=await call('/profile/me');setProfile({...d.profile,name:d.profile.name||''})}catch{}setModal('profile')}
  async function saveProfile(e){e.preventDefault();try{await call('/profile/me',{method:'PUT',body:JSON.stringify(profile)});setUser({...user,name:profile.name});setModal('');flash('Đã cập nhật hồ sơ.')}catch(e){flash(e.message)}}
  async function openChat(item){if(!user){setModal('login');return}if(item.user_id===user.id){flash('Đây là tin đăng của bạn.');return}setSelected(item);try{const d=await call('/messages/'+item.user_id);setMessages(d.messages)}catch{setMessages([])}setModal('chat')}
- async function sendMessage(e){e.preventDefault();if(!messageText.trim())return;try{await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body:messageText})});setMessages([...messages,{sender_id:user.id,body:messageText,created_at:new Date().toISOString()}]);setMessageText('')}catch(e){flash(e.message)}}
+ async function sendMessage(e){e.preventDefault();if(!messageText.trim())return;try{await call('/messages',{method:'POST',body:JSON.stringify({receiver_id:selected.user_id,body:messageText})});setMessages([...messages,{sender_id:user.id,body:messageText,created_at:new Date().toISOString()}]);setMessageText('');loadConversations()}catch(e){flash(e.message)}}
  const districts=['Tất cả khu vực','Bình Thạnh','Gò Vấp','Thủ Đức','Quận 1','Quận 3','Tân Bình','Phú Nhuận','Quận 7'];
  return <div className="min-h-screen bg-[#f7f8f6] text-slate-800">
  <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/90 backdrop-blur"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4">
  <button onClick={()=>setPage('home')} className="flex items-center gap-2"><span className="grid h-9 w-9 place-items-center rounded-xl bg-brand-600 text-white"><Home size={19}/></span><span className="text-xl font-extrabold tracking-tight">room<span className="text-brand-600">mate.</span></span></button>
  <nav className="hidden items-center gap-8 text-sm font-semibold text-slate-600 md:flex"><button onClick={()=>setPage('home')} className="hover:text-brand-600">Khám phá</button><button onClick={()=>setPage('how')} className="hover:text-brand-600">Cách hoạt động</button><button onClick={()=>setPage('safety')} className="hover:text-brand-600">An toàn</button></nav>
- <div className="flex items-center gap-2">{user?<><button onClick={openProfile} className="hidden items-center gap-2 rounded-full border px-3 py-2 text-sm font-semibold sm:flex"><UserRound size={16}/>{user.name}</button><button className="rounded-xl p-2 text-slate-500 hover:bg-slate-100" title="Đăng xuất" onClick={()=>{localStorage.removeItem('rm_token');setUser(null);flash('Bạn đã đăng xuất.')}}><LogOut size={18}/></button></>:<button onClick={()=>setModal('login')} className="rounded-xl px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-100">Đăng nhập</button>}<button onClick={()=>{if(!user)setModal('login');else setModal('listing')}} className="flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-brand-700"><Plus size={17}/> <span className="hidden sm:inline">Đăng tin</span></button></div>
+ <div className="flex items-center gap-2">{user?<><button onClick={()=>{setSelected(null);setMessages([]);setPage('inbox');loadConversations()}} className="relative flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-sm font-bold text-slate-700 hover:bg-slate-50"><MessageCircle size={17}/> <span className="hidden sm:inline">Tin nhắn</span>{unreadCount>0&&<span className="absolute -right-2 -top-2 grid h-5 min-w-5 place-items-center rounded-full bg-red-600 px-1 text-[10px] font-extrabold leading-none text-white ring-2 ring-white">{unreadCount>99?'99+':unreadCount}</span>}</button><button onClick={openProfile} className="hidden items-center gap-2 rounded-full border px-3 py-2 text-sm font-semibold sm:flex"><UserRound size={16}/>{user.name}</button><button className="rounded-xl p-2 text-slate-500 hover:bg-slate-100" title="Đăng xuất" onClick={()=>{localStorage.removeItem('rm_token');setUser(null);flash('Bạn đã đăng xuất.')}}><LogOut size={18}/></button></>:<button onClick={()=>setModal('login')} className="rounded-xl px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-100">Đăng nhập</button>}<button onClick={()=>{if(!user)setModal('login');else setModal('listing')}} className="flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-brand-700"><Plus size={17}/> <span className="hidden sm:inline">Đăng tin</span></button></div>
  </div></header>
  <main className="mx-auto max-w-7xl px-5 pb-20">
  {page==='home'?<>
@@ -38,7 +52,73 @@ function App(){
  <section id="listings" className="pt-16"><div className="flex flex-wrap items-end justify-between gap-4"><div><p className="text-sm font-bold uppercase tracking-[.16em] text-brand-600">Cơ hội kết nối</p><h2 className="mt-2 text-3xl font-extrabold tracking-tight">Tin tìm bạn ở ghép</h2><p className="mt-2 text-sm text-slate-500">Khám phá những người đang tìm bạn đồng hành.</p></div><select value={gender} onChange={e=>setGender(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold outline-none focus:border-brand-500"><option>Tất cả</option><option>Nam</option><option>Nữ</option></select></div>
  <div className="mt-7 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">{filtered.map((item,i)=><article key={item.id} className="group overflow-hidden rounded-2xl border border-slate-200 bg-white transition hover:-translate-y-1 hover:shadow-xl hover:shadow-slate-900/5"><div className={`relative h-48 overflow-hidden ${['bg-[#dcece4]','bg-[#e7e7df]','bg-[#e2e8f0]'][i%3]}`}><div className="absolute inset-0 grid place-items-center"><div className="flex h-28 w-40 items-center justify-center rounded-2xl border border-white/70 bg-white/30 shadow-inner"><Home size={48} strokeWidth={1} className="text-brand-700/50"/></div></div><span className="absolute left-4 top-4 rounded-full bg-white/90 px-3 py-1.5 text-xs font-bold text-slate-700">{item.gender_preference==='Không yêu cầu'?'Không giới hạn':`Ưu tiên ${item.gender_preference.toLowerCase()}`}</span><button onClick={()=>flash(user?'Đã lưu tin vào danh sách yêu thích (bản MVP).':'Đăng nhập để lưu tin yêu thích.')} className="absolute right-4 top-4 grid h-9 w-9 place-items-center rounded-full bg-white/90 text-slate-500 hover:text-rose-500"><Heart size={17}/></button></div><div className="p-5"><div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500"><MapPin size={14} className="text-brand-600"/>{item.district}, {item.city}</div><h3 className="mt-3 min-h-[52px] text-lg font-extrabold leading-6 group-hover:text-brand-700">{item.title}</h3><div className="mt-3 flex items-center justify-between"><p className="text-xl font-black text-brand-700">{money(item.price)}<span className="text-xs font-medium text-slate-400">/tháng</span></p><span className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-600">{item.room_type}</span></div><div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4"><div className="flex items-center gap-2"><div className="grid h-8 w-8 place-items-center rounded-full bg-emerald-50 text-xs font-bold text-brand-700">{(item.owner_name||'R').slice(0,1)}</div><span className="text-sm font-semibold text-slate-600">{item.owner_name||'Thành viên RoomMate'}</span></div><button onClick={()=>{setSelected(item);setModal('detail')}} className="flex items-center gap-1 text-sm font-bold text-brand-700">Chi tiết <ArrowRight size={15}/></button></div></div></article>)}</div>{filtered.length===0&&<div className="rounded-2xl border border-dashed border-slate-300 py-16 text-center"><Search className="mx-auto text-slate-300" size={32}/><p className="mt-3 font-bold">Chưa tìm thấy tin phù hợp</p><p className="mt-1 text-sm text-slate-500">Thử thay đổi từ khóa hoặc bộ lọc nhé.</p></div>}</section>
  <section className="mt-20 grid gap-5 rounded-3xl bg-[#eaf5ee] p-8 md:grid-cols-3 md:p-10"><div><div className="grid h-11 w-11 place-items-center rounded-xl bg-white text-brand-700"><Search/></div><h3 className="mt-4 text-lg font-extrabold">Tìm đúng nhu cầu</h3><p className="mt-2 text-sm leading-6 text-slate-600">Lọc theo khu vực, chi phí và mong muốn ở ghép.</p></div><div><div className="grid h-11 w-11 place-items-center rounded-xl bg-white text-brand-700"><UserRound/></div><h3 className="mt-4 text-lg font-extrabold">Hiểu nhau trước khi ở</h3><p className="mt-2 text-sm leading-6 text-slate-600">Tìm hiểu hồ sơ, thói quen và lối sống của người đăng.</p></div><div><div className="grid h-11 w-11 place-items-center rounded-xl bg-white text-brand-700"><ShieldCheck/></div><h3 className="mt-4 text-lg font-extrabold">Kết nối an tâm</h3><p className="mt-2 text-sm leading-6 text-slate-600">Chủ động trao đổi và xác minh thông tin trước khi gặp.</p></div></section>
- </>:<section className="mx-auto max-w-3xl py-20"><p className="font-bold uppercase tracking-widest text-brand-600">RoomMate</p><h1 className="mt-3 text-4xl font-black">{page==='how'?'Cách RoomMate hoạt động':'An toàn khi tìm bạn trọ'}</h1><p className="mt-5 leading-8 text-slate-600">{page==='how'?'Tạo tài khoản, hoàn thiện hồ sơ, tìm tin phù hợp và nhắn tin trực tiếp với người đăng. Khi đã thống nhất, hãy gặp nhau tại nơi công cộng và cùng kiểm tra điều kiện thuê trước khi đặt cọc.':'Không chuyển tiền đặt cọc khi chưa xác minh người cho thuê và nơi ở. Gặp mặt tại địa điểm an toàn, kiểm tra giấy tờ và thỏa thuận bằng văn bản. Không chia sẻ mật khẩu, mã OTP hoặc thông tin nhạy cảm.'}</p><button onClick={()=>setPage('home')} className="mt-8 rounded-xl bg-brand-600 px-5 py-3 font-bold text-white">Quay lại khám phá</button></section>}
+ </>:page==='inbox'?<section className="mx-auto max-w-6xl py-8">
+  <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <p className="text-sm font-bold uppercase tracking-widest text-brand-600">Kết nối của bạn</p>
+      <h1 className="mt-2 text-3xl font-black">Hộp thư</h1>
+      <p className="mt-2 text-sm text-slate-500">Tất cả cuộc trò chuyện bạn gửi và nhận.</p>
+    </div>
+    <button onClick={loadConversations} className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold hover:bg-slate-50">Làm mới</button>
+  </div>
+
+  <div className="grid min-h-[620px] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm md:grid-cols-[320px_minmax(0,1fr)]">
+    <aside className={`${selected?.user_id?'hidden md:block':'block'} border-r border-slate-200`}>
+      <div className="border-b border-slate-200 px-4 py-4">
+        <h2 className="font-extrabold">Cuộc trò chuyện</h2>
+        <p className="mt-1 text-xs text-slate-500">{conversations.length} cuộc hội thoại</p>
+      </div>
+      <div className="max-h-[560px] overflow-y-auto">
+        {inboxBusy?<p className="p-8 text-center text-sm text-slate-500">Đang tải hội thoại...</p>:
+        conversations.length===0?<div className="p-8 text-center">
+          <MessageCircle className="mx-auto text-slate-300" size={32}/>
+          <p className="mt-3 text-sm font-bold">Chưa có hội thoại</p>
+          <p className="mt-1 text-xs text-slate-500">Tin nhắn đến và đi sẽ xuất hiện tại đây.</p>
+        </div>:conversations.map(c=><button key={c.other_user_id} onClick={()=>openConversation(c)} className={`flex w-full items-center gap-3 border-b border-slate-100 p-4 text-left hover:bg-slate-50 ${selected?.user_id===c.other_user_id?'bg-emerald-50':''}`}>
+          <div className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-emerald-100 font-extrabold text-brand-700">{(c.other_name||'R').slice(0,1).toUpperCase()}</div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <p className="truncate font-extrabold text-slate-800">{c.other_name||'Thành viên RoomMate'}</p>
+                {c.unread_count>0&&<span className="grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-red-600 px-1 text-[10px] font-extrabold leading-none text-white">{c.unread_count>99?'99+':c.unread_count}</span>}
+              </div>
+              <span className="shrink-0 text-[10px] text-slate-400">{c.updated_at?new Date(c.updated_at).toLocaleDateString('vi-VN'):''}</span>
+            </div>
+            <p className="mt-1 truncate text-xs text-slate-500">{(c.last_sender_id===user.id?'Bạn: ':'')+(c.last_message||'Bắt đầu trò chuyện')}</p>
+          </div>
+        </button>)}
+      </div>
+    </aside>
+
+    <main className={`${selected?.user_id?'flex':'hidden md:flex'} min-w-0 flex-col`}>
+      {selected?.user_id?<>
+        <div className="flex items-center gap-3 border-b border-slate-200 px-4 py-4">
+          <button onClick={()=>setSelected(null)} className="rounded-lg p-2 hover:bg-slate-100 md:hidden" aria-label="Quay lại danh sách">
+            <ArrowRight className="rotate-180" size={18}/>
+          </button>
+          <div className="grid h-10 w-10 place-items-center rounded-full bg-emerald-100 font-extrabold text-brand-700">{(selected.owner_name||'R').slice(0,1).toUpperCase()}</div>
+          <div>
+            <h2 className="font-extrabold">{selected.owner_name||'Thành viên RoomMate'}</h2>
+            <p className="text-xs text-slate-500">Cuộc trò chuyện riêng</p>
+          </div>
+        </div>
+        <div className="flex flex-1 flex-col gap-3 overflow-y-auto bg-slate-50/70 p-4">
+          {messages.map((m,i)=><div key={m.id||i} className={`max-w-[82%] rounded-2xl px-4 py-3 text-sm shadow-sm ${m.sender_id===user.id?'ml-auto bg-brand-600 text-white':'mr-auto border border-slate-200 bg-white text-slate-700'}`}>
+            <p className="whitespace-pre-wrap break-words">{m.body}</p>
+            <p className={`mt-1 text-[10px] ${m.sender_id===user.id?'text-white/70':'text-slate-400'}`}>{m.created_at?new Date(m.created_at).toLocaleString('vi-VN'):''}</p>
+          </div>)}
+          {!messages.length&&<p className="m-auto text-sm text-slate-400">Chưa có tin nhắn. Hãy gửi lời chào để bắt đầu.</p>}
+        </div>
+        <form onSubmit={sendMessage} className="flex gap-2 border-t border-slate-200 bg-white p-3">
+          <input value={messageText} onChange={e=>setMessageText(e.target.value)} className="input flex-1" placeholder="Nhập tin nhắn..."/>
+          <button className="rounded-xl bg-brand-600 px-4 text-white" aria-label="Gửi tin nhắn"><Send size={18}/></button>
+        </form>
+      </>:<div className="hidden flex-1 items-center justify-center text-center text-slate-400 md:flex">
+        <div><MessageCircle className="mx-auto" size={42}/><p className="mt-3 text-sm">Chọn một cuộc trò chuyện ở bên trái để xem tin nhắn.</p></div>
+      </div>}
+    </main>
+  </div>
+</section>:<section className="mx-auto max-w-3xl py-20"><p className="font-bold uppercase tracking-widest text-brand-600">RoomMate</p><h1 className="mt-3 text-4xl font-black">{page==='how'?'Cách RoomMate hoạt động':'An toàn khi tìm bạn trọ'}</h1><p className="mt-5 leading-8 text-slate-600">{page==='how'?'Tạo tài khoản, hoàn thiện hồ sơ, tìm tin phù hợp và nhắn tin trực tiếp với người đăng. Khi đã thống nhất, hãy gặp nhau tại nơi công cộng và cùng kiểm tra điều kiện thuê trước khi đặt cọc.':'Không chuyển tiền đặt cọc khi chưa xác minh người cho thuê và nơi ở. Gặp mặt tại địa điểm an toàn, kiểm tra giấy tờ và thỏa thuận bằng văn bản. Không chia sẻ mật khẩu, mã OTP hoặc thông tin nhạy cảm.'}</p><button onClick={()=>setPage('home')} className="mt-8 rounded-xl bg-brand-600 px-5 py-3 font-bold text-white">Quay lại khám phá</button></section>}
  </main>
  <footer className="border-t border-slate-200 bg-white"><div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-5 py-8"><div><div className="text-lg font-extrabold">room<span className="text-brand-600">mate.</span></div><p className="mt-1 text-xs text-slate-500">Tìm người hợp, sẻ chia không gian sống.</p></div><p className="text-xs text-slate-400">© 2026 RoomMate. Sản phẩm MVP.</p></div></footer>
  {notice&&<div className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white shadow-xl"><CheckCircle2 size={17} className="text-emerald-300"/>{notice}</div>}
