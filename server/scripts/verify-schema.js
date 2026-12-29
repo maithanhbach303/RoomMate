@@ -120,48 +120,46 @@ async function run() {
     console.log('✅ Bảng public.messages: đủ cột trạng thái real-time.');
   }
 
-  // 3c. Check phone verification columns & table
-  const { error: userPhoneErr } = await db
+  // 3c. Check email verification columns & table
+  const { error: userEmailErr } = await db
     .from('users')
-    .select('id,phone_number,phone_verified,phone_verified_at')
+    .select('id,email,email_verified,email_verified_at')
     .limit(1);
-  if (userPhoneErr) {
-    console.error('❌ Cột xác minh SĐT trên public.users chưa đủ:', userPhoneErr.message);
+  if (userEmailErr) {
+    console.error('❌ Cột xác minh email trên public.users chưa đủ:', userEmailErr.message);
     hasError = true;
   } else {
-    console.log('✅ Bảng public.users: đủ cột phone_number, phone_verified, phone_verified_at.');
+    console.log('✅ Bảng public.users: đủ cột email_verified, email_verified_at.');
   }
 
   const { error: otpTableErr } = await db
-    .from('phone_verification_sessions')
-    .select('id,phone_number,purpose,status')
+    .from('email_verification_sessions')
+    .select('id,email,purpose,status')
     .limit(1);
   if (otpTableErr) {
-    console.error('❌ Bảng public.phone_verification_sessions chưa sẵn sàng:', otpTableErr.message);
+    console.error('❌ Bảng public.email_verification_sessions chưa sẵn sàng:', otpTableErr.message);
     hasError = true;
   } else {
-    console.log('✅ Bảng public.phone_verification_sessions: sẵn sàng.');
+    console.log('✅ Bảng public.email_verification_sessions: sẵn sàng.');
   }
 
   if (hasError) {
     console.log('\n👉 Hãy chạy các file migration trong Supabase Dashboard → SQL Editor:');
     console.log('   - supabase/migrations/20261222_landlord_listings.sql');
     console.log('   - supabase/migrations/20261227_realtime_chat.sql');
-    console.log('   - supabase/migrations/20261228_phone_verification.sql');
+    console.log('   - supabase/migrations/20261229_email_verification.sql');
     process.exit(1);
   }
 
-  // 4. Check Twilio Verify SMS config (non-blocking info)
-  const hasTwilio = Boolean(
-    process.env.TWILIO_ACCOUNT_SID?.trim() &&
-      process.env.TWILIO_AUTH_TOKEN?.trim() &&
-      process.env.TWILIO_VERIFY_SERVICE_SID?.trim()
+  // 4. Check Gmail SMTP Email OTP config (non-blocking info)
+  const hasEmailSmtp = Boolean(
+    process.env.EMAIL_USER?.trim() && process.env.EMAIL_APP_PASSWORD?.trim()
   );
-  if (hasTwilio) {
-    console.log('✅ Twilio Verify SMS: đã cấu hình đủ biến môi trường.');
+  if (hasEmailSmtp) {
+    console.log('✅ Gmail SMTP (Nodemailer): đã cấu hình EMAIL_USER & EMAIL_APP_PASSWORD.');
   } else {
     console.warn(
-      '⚠️ Twilio Verify SMS: chưa điền TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_VERIFY_SERVICE_SID (chế độ dev mock chỉ bật khi NODE_ENV !== production).'
+      '⚠️ Gmail SMTP: chưa điền EMAIL_USER / EMAIL_APP_PASSWORD (chế độ dev mock chỉ bật khi NODE_ENV !== production).'
     );
   }
 

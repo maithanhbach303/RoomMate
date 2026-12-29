@@ -40,7 +40,6 @@ export const ALLOWED_IMAGE_MIMES = new Map([
   ['image/webp', 'webp']
 ]);
 
-export const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 export const MAX_IMAGES_PER_LISTING = 10;
 export const MAX_IMAGE_URL_LENGTH = 2000;
 
@@ -96,9 +95,6 @@ export function validateImageFile({ buffer, mimeType, size }) {
   const actualSize = buffer ? buffer.length : size;
   if (!Buffer.isBuffer(buffer) || actualSize === 0) {
     return { ok: false, error: 'Tệp hình ảnh trống hoặc không hợp lệ.' };
-  }
-  if (actualSize > MAX_IMAGE_SIZE_BYTES) {
-    return { ok: false, error: 'Mỗi ảnh không được vượt quá 5MB.' };
   }
   const declared = String(mimeType || '').toLowerCase().trim();
   const normalizedDeclared = declared === 'image/jpg' ? 'image/jpeg' : declared;
@@ -470,7 +466,7 @@ export function formatListingsResponse(rows = [], { viewerId = null, includeCont
       cover_image: formattedImages[0]?.url || '',
       owner_name: users?.name || rest.contact_name || 'Chủ trọ RoomMate',
       owner_joined_at: users?.created_at || null,
-      owner_phone_verified: Boolean(users?.phone_verified)
+      owner_email_verified: Boolean(users?.email_verified)
     };
   });
 }

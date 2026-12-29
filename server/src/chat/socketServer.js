@@ -141,7 +141,7 @@ export function attachSocketServer(httpServer, { db, jwtSecret, clientOrigins = 
       }
 
       try {
-        // Require phone verification only when initiating a brand-new conversation via receiver_id
+        // Require email verification only when initiating a brand-new conversation via receiver_id
         if (!payload.conversation_id && payload.receiver_id && payload.receiver_id !== userId) {
           const [userA, userB] =
             userId < payload.receiver_id
@@ -156,14 +156,14 @@ export function attachSocketServer(httpServer, { db, jwtSecret, clientOrigins = 
           if (!existingConv) {
             const { data: senderUser } = await db
               .from('users')
-              .select('phone_verified')
+              .select('email_verified')
               .eq('id', userId)
               .maybeSingle();
-            if (!senderUser?.phone_verified) {
+            if (!senderUser?.email_verified) {
               return ack?.({
                 ok: false,
-                code: 'PHONE_VERIFICATION_REQUIRED',
-                error: 'Vui lòng xác minh số điện thoại bằng mã OTP trước khi bắt đầu cuộc trò chuyện mới.'
+                code: 'EMAIL_VERIFICATION_REQUIRED',
+                error: 'Vui lòng xác minh email bằng mã OTP trước khi bắt đầu cuộc trò chuyện mới.'
               });
             }
           }

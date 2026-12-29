@@ -2,7 +2,7 @@
  * Zero-dependency streaming multipart/form-data parser for image uploads.
  * Enforces strict byte and file count limits while reading the stream to prevent DoS.
  */
-export function parseMultipart(req, { maxTotalBytes = 28 * 1024 * 1024, maxFiles = 10 } = {}) {
+export function parseMultipart(req, { maxTotalBytes = Infinity, maxFiles = 10 } = {}) {
   return new Promise((resolve, reject) => {
     const contentType = req.headers['content-type'] || '';
     const match = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/i);

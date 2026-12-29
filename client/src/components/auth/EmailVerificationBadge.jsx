@@ -1,7 +1,7 @@
 import React from 'react';
-import { Clock, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { Clock, MailCheck, MailWarning } from 'lucide-react';
 
-export default function PhoneVerificationBadge({ status = 'unverified', size = 'sm' }) {
+export default function EmailVerificationBadge({ status = 'unverified', size = 'sm' }) {
   const normalized =
     status === true || status === 'verified'
       ? 'verified'
@@ -11,8 +11,8 @@ export default function PhoneVerificationBadge({ status = 'unverified', size = '
 
   const config = {
     verified: {
-      label: 'Đã xác minh SĐT',
-      icon: ShieldCheck,
+      label: 'Đã xác minh email',
+      icon: MailCheck,
       className: 'border-emerald-200 bg-emerald-50 text-emerald-700'
     },
     pending: {
@@ -21,8 +21,8 @@ export default function PhoneVerificationBadge({ status = 'unverified', size = '
       className: 'border-amber-200 bg-amber-50 text-amber-700'
     },
     unverified: {
-      label: 'Chưa xác minh SĐT',
-      icon: ShieldAlert,
+      label: 'Chưa xác minh email',
+      icon: MailWarning,
       className: 'border-slate-200 bg-slate-100 text-slate-600'
     }
   }[normalized];

@@ -175,12 +175,13 @@ test('detectImageMime and validateImageFile block spoofed, oversized, and unsupp
     false
   );
   assert.equal(validateImageFile({ buffer: PNG_BYTES, mimeType: 'image/svg+xml' }).ok, false);
+  // Larger buffers are allowed (no per-image size cap)
   assert.equal(
     validateImageFile({
-      buffer: Buffer.concat([JPEG_BYTES, Buffer.alloc(5 * 1024 * 1024 + 10)]),
+      buffer: Buffer.concat([JPEG_BYTES, Buffer.alloc(6 * 1024 * 1024)]),
       mimeType: 'image/jpeg'
     }).ok,
-    false
+    true
   );
 });
 

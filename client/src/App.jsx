@@ -22,8 +22,8 @@ import {
   X
 } from 'lucide-react';
 import ListingCard from './components/ListingCard';
-import PhoneVerificationBadge from './components/auth/PhoneVerificationBadge';
-import PhoneVerificationModal from './components/auth/PhoneVerificationModal';
+import EmailVerificationBadge from './components/auth/EmailVerificationBadge';
+import EmailVerificationModal from './components/auth/EmailVerificationModal';
 import RegisterForm from './components/auth/RegisterForm';
 import { useSocket } from './hooks/useSocket';
 import { apiCall, getToken, setToken } from './lib/api';
@@ -73,8 +73,8 @@ function App() {
     habits: ''
   });
   const [busy, setBusy] = useState(false);
-  const [phoneModalOpen, setPhoneModalOpen] = useState(false);
-  const [phoneModalReason, setPhoneModalReason] = useState('');
+  const [emailModalOpen, setEmailModalOpen] = useState(false);
+  const [emailModalReason, setEmailModalReason] = useState('');
 
   // Home discovery state (real Supabase data, NO hardcoded demo fallback)
   const [items, setItems] = useState([]);
@@ -216,20 +216,20 @@ function App() {
     setModal('login');
   }
 
-  function openPhoneVerification(reason = '') {
+  function openEmailVerification(reason = '') {
     if (!user) {
       openLoginModal();
       return;
     }
-    setPhoneModalReason(reason);
-    setPhoneModalOpen(true);
+    setEmailModalReason(reason);
+    setEmailModalOpen(true);
   }
 
   function handleRegisterSuccess(data) {
     setToken(data.token);
     setUser(data.user);
     setModal('');
-    notify('Đăng ký và xác minh số điện thoại thành công!', 'success');
+    notify('Đăng ký và xác minh email thành công!', 'success');
     if (pendingRouteAfterAuth) {
       const target = pendingRouteAfterAuth;
       setPendingRouteAfterAuth('');
@@ -237,25 +237,23 @@ function App() {
     }
   }
 
-  function handlePhoneVerified(info) {
+  function handleEmailVerified(info) {
     setUser(prev =>
       prev
         ? {
             ...prev,
-            phone_number_masked: info.phone_number_masked,
-            phone_verified: true,
-            phone_verified_at: info.phone_verified_at
+            email_verified: true,
+            email_verified_at: info.email_verified_at
           }
         : prev
     );
     setProfile(prev => ({
       ...prev,
-      phone_number_masked: info.phone_number_masked,
-      phone_verified: true,
-      phone_verified_at: info.phone_verified_at
+      email_verified: true,
+      email_verified_at: info.email_verified_at
     }));
-    setPhoneModalReason('');
-    notify('Xác minh số điện thoại thành công!', 'success');
+    setEmailModalReason('');
+    notify('Xác minh email thành công!', 'success');
   }
 
   async function submitAuth(e) {
@@ -596,7 +594,7 @@ function App() {
           <CreateListingPage
             user={user}
             onRequireLogin={() => openLoginModal('/landlord/create-listing')}
-            onRequirePhoneVerification={openPhoneVerification}
+            onRequireEmailVerification={openEmailVerification}
             onNavigate={navigate}
             onNotify={notify}
           />
@@ -605,7 +603,7 @@ function App() {
             listingId={route.id}
             user={user}
             onRequireLogin={() => openLoginModal(`/landlord/listings/${route.id}/edit`)}
-            onRequirePhoneVerification={openPhoneVerification}
+            onRequireEmailVerification={openEmailVerification}
             onNavigate={navigate}
             onNotify={notify}
           />
@@ -640,7 +638,7 @@ function App() {
               }
             }}
             onRequireLogin={() => openLoginModal('/messages')}
-            onRequirePhoneVerification={openPhoneVerification}
+            onRequireEmailVerification={openEmailVerification}
             onNotify={notify}
           />
         ) : route.name === 'how' || route.name === 'safety' ? (
@@ -1089,41 +1087,42 @@ function App() {
 
             {modal === 'profile' && (
               <form onSubmit={saveProfile} className="space-y-4">
-                {/* Phone verification section */}
+                {/* Email verification section */}
                 <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                        Số điện thoại
+                        Email tài khoản
                       </p>
                       <div className="mt-1 flex flex-wrap items-center gap-2">
                         <span className="text-sm font-extrabold text-slate-900">
-                          {user?.phone_number_masked || profile.phone_number_masked || 'Chưa liên kết'}
+                          {user?.email || profile.email || '—'}
                         </span>
-                        <PhoneVerificationBadge
-                          status={Boolean(user?.phone_verified || profile.phone_verified)}
+                        <EmailVerificationBadge
+                          status={Boolean(user?.email_verified || profile.email_verified)}
                           size="xs"
                         />
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openPhoneVerification(
-                          user?.phone_verified
-                            ? 'Nhập số điện thoại mới để xác minh bằng SMS OTP.'
-                            : 'Xác minh số điện thoại để đăng tin công khai và bắt đầu cuộc trò chuyện mới.'
-                        )
-                      }
-                      className="rounded-xl border border-brand-200 bg-white px-3.5 py-2 text-xs font-bold text-brand-700 hover:bg-brand-50"
-                    >
-                      {user?.phone_verified ? 'Đổi số điện thoại' : 'Xác minh ngay'}
-                    </button>
+                    {!user?.email_verified && !profile.email_verified && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openEmailVerification(
+                            'Xác minh email để đăng tin công khai và bắt đầu cuộc trò chuyện mới.'
+                          )
+                        }
+                        className="rounded-xl border border-brand-200 bg-white px-3.5 py-2 text-xs font-bold text-brand-700 hover:bg-brand-50"
+                      >
+                        Xác minh ngay
+                      </button>
+                    )}
                   </div>
                 </div>
 
                 {[
                   ['name', 'Họ và tên'],
+                  ['phone', 'Số điện thoại'],
                   ['occupation', 'Nghề nghiệp'],
                   ['gender', 'Giới tính'],
                   ['habits', 'Thói quen sinh hoạt']
@@ -1212,16 +1211,16 @@ function App() {
           </div>
         </div>
       )}
-      {/* Phone Verification Modal (for existing accounts & policy prompts) */}
-      <PhoneVerificationModal
-        open={phoneModalOpen}
+      {/* Email Verification Modal (for existing accounts & policy prompts) */}
+      <EmailVerificationModal
+        open={emailModalOpen}
         user={user}
-        reason={phoneModalReason}
+        reason={emailModalReason}
         onClose={() => {
-          setPhoneModalOpen(false);
-          setPhoneModalReason('');
+          setEmailModalOpen(false);
+          setEmailModalReason('');
         }}
-        onVerified={handlePhoneVerified}
+        onVerified={handleEmailVerified}
       />
     </div>
   );

@@ -48,7 +48,7 @@ export function useChat({
   connected,
   reconnectCount = 0,
   initialPartnerId = null,
-  onRequirePhoneVerification
+  onRequireEmailVerification
 }) {
   const [conversations, setConversations] = useState([]);
   const [activeConversationId, setActiveConversationId] = useState(null);
@@ -188,15 +188,15 @@ export function useChat({
         setActiveConversationId(conv.id);
         return conv;
       } catch (err) {
-        if (err.code === 'PHONE_VERIFICATION_REQUIRED' && onRequirePhoneVerification) {
-          onRequirePhoneVerification(err.message);
+        if (err.code === 'EMAIL_VERIFICATION_REQUIRED' && onRequireEmailVerification) {
+          onRequireEmailVerification(err.message);
         } else {
           setError(err.message || 'Không thể bắt đầu cuộc trò chuyện.');
         }
         return null;
       }
     },
-    [user?.id, onRequirePhoneVerification]
+    [user?.id, onRequireEmailVerification]
   );
 
   // Initial conversations fetch + optional partner query auto-open

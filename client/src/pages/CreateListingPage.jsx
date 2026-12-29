@@ -38,7 +38,7 @@ export default function CreateListingPage({
   listingId = null,
   user,
   onRequireLogin,
-  onRequirePhoneVerification,
+  onRequireEmailVerification,
   onNavigate,
   onNotify
 }) {
@@ -201,8 +201,8 @@ export default function CreateListingPage({
 
       onNavigate('/landlord/listings');
     } catch (err) {
-      if (err.code === 'PHONE_VERIFICATION_REQUIRED' && onRequirePhoneVerification) {
-        onRequirePhoneVerification(err.message);
+      if (err.code === 'EMAIL_VERIFICATION_REQUIRED' && onRequireEmailVerification) {
+        onRequireEmailVerification(err.message);
       } else {
         onNotify?.(err.message || 'Không thể lưu tin đăng.', 'error');
       }

@@ -1,7 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
-  Cloud,
   ImageOff,
   Link2,
   Loader2,
@@ -10,12 +9,8 @@ import {
   Trash2,
   UploadCloud
 } from 'lucide-react';
-import { uploadImagesToCloudinary } from '../lib/api';
-import {
-  ALLOWED_IMAGE_TYPES,
-  MAX_IMAGE_SIZE_BYTES,
-  MAX_IMAGES_PER_LISTING
-} from '../lib/constants';
+import { uploadImages } from '../lib/api';
+import { ALLOWED_IMAGE_TYPES, MAX_IMAGES_PER_LISTING } from '../lib/constants';
 
 function isValidUrl(value) {
   const trimmed = String(value || '').trim();
@@ -28,11 +23,6 @@ function isValidUrl(value) {
   }
 }
 
-/**
- * Hybrid image uploader:
- * - Default mode: upload files through backend -> Cloudinary -> stores returned HTTPS URL
- * - Optional mode: paste image URL(s) directly
- */
 export default function ImageUploader({
   images = [],
   onChange,
@@ -75,10 +65,6 @@ export default function ImageUploader({
         rejected.push(`${file.name} (chỉ chấp nhận JPG, PNG, WebP)`);
         continue;
       }
-      if (file.size > MAX_IMAGE_SIZE_BYTES) {
-        rejected.push(`${file.name} (vượt quá 5MB)`);
-        continue;
-      }
       if (accepted.length >= remaining) {
         rejected.push(`${file.name} (vượt giới hạn ${MAX_IMAGES_PER_LISTING} ảnh)`);
         continue;
@@ -93,7 +79,7 @@ export default function ImageUploader({
 
     setBusyState(true);
     try {
-      const data = await uploadImagesToCloudinary(accepted);
+      const data = await uploadImages(accepted);
       const uploaded = Array.isArray(data.images) ? data.images : [];
       if (uploaded.length > 0) {
         const next = [...images, ...uploaded];
@@ -103,7 +89,7 @@ export default function ImageUploader({
         onChange(next);
       }
     } catch (err) {
-      setErrorMsg(err.message || 'Không thể tải ảnh lên Cloudinary.');
+      setErrorMsg(err.message || 'Không thể tải ảnh lên. Vui lòng thử lại.');
     } finally {
       setBusyState(false);
     }
@@ -119,7 +105,7 @@ export default function ImageUploader({
       .filter(Boolean);
 
     if (candidates.length === 0) {
-      setErrorMsg('Vui lòng dán ít nhất một đường dẫn ảnh (https://...).');
+      setErrorMsg('Vui lòng dán ít nhất một đường dẫn ảnh hợp lệ.');
       return;
     }
 
@@ -135,11 +121,11 @@ export default function ImageUploader({
 
     for (const url of candidates) {
       if (!isValidUrl(url)) {
-        rejected.push(`URL không hợp lệ: ${url.slice(0, 60)}`);
+        rejected.push(`Đường dẫn không hợp lệ: ${url.slice(0, 60)}`);
         continue;
       }
       if (existingUrls.has(url)) {
-        rejected.push(`URL đã tồn tại: ${url.slice(0, 60)}`);
+        rejected.push(`Ảnh đã tồn tại: ${url.slice(0, 60)}`);
         continue;
       }
       if (accepted.length >= remaining) {
@@ -206,7 +192,7 @@ export default function ImageUploader({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <UploadCloud size={15} /> Tải ảnh lên (Cloudinary)
+            <UploadCloud size={15} /> Tải ảnh lên
           </button>
           <button
             type="button"
@@ -221,7 +207,7 @@ export default function ImageUploader({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Link2 size={15} /> Dán URL ảnh
+            <Link2 size={15} /> Dán link ảnh
           </button>
         </div>
 
@@ -263,11 +249,15 @@ export default function ImageUploader({
           />
 
           <div className="mx-auto grid h-14 w-14 place-items-center rounded-2xl bg-white text-brand-600 shadow-sm">
-            {uploading ? <Loader2 size={28} className="animate-spin" /> : <Cloud size={28} />}
+            {uploading ? (
+              <Loader2 size={28} className="animate-spin" />
+            ) : (
+              <UploadCloud size={28} />
+            )}
           </div>
           <p className="mt-4 text-sm font-bold text-slate-800">
             {uploading ? (
-              'Đang tải ảnh lên Cloudinary...'
+              'Đang tải ảnh lên...'
             ) : (
               <>
                 Kéo thả ảnh vào đây hoặc{' '}
@@ -276,7 +266,7 @@ export default function ImageUploader({
             )}
           </p>
           <p className="mt-1.5 text-xs text-slate-500">
-            Ảnh được tải lên Cloudinary và tự lưu bằng đường dẫn HTTPS vào cơ sở dữ liệu · JPG, PNG, WebP · Tối đa 5MB/ảnh
+            Hỗ trợ định dạng JPG, PNG, WebP · Tối đa {MAX_IMAGES_PER_LISTING} ảnh
           </p>
         </div>
       ) : (
@@ -284,7 +274,7 @@ export default function ImageUploader({
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-sm font-bold text-slate-800">
               <Link2 size={16} className="text-brand-600" />
-              Dán đường dẫn ảnh trực tiếp
+              Dán đường dẫn ảnh
             </span>
             <button
               type="button"
@@ -294,7 +284,7 @@ export default function ImageUploader({
               }}
               className="text-xs font-bold text-brand-700 hover:underline"
             >
-              {multiUrl ? 'Nhập 1 URL' : 'Dán nhiều URL'}
+              {multiUrl ? 'Nhập 1 link' : 'Dán nhiều link'}
             </button>
           </div>
 
@@ -305,7 +295,7 @@ export default function ImageUploader({
                 value={urlInput}
                 disabled={busy}
                 onChange={e => setUrlInput(e.target.value)}
-                placeholder={'https://res.cloudinary.com/...\nhttps://example.com/phong-2.jpg'}
+                placeholder={'https://example.com/phong-1.jpg\nhttps://example.com/phong-2.jpg'}
                 className="input bg-white"
               />
               <div className="flex justify-end">
@@ -315,7 +305,7 @@ export default function ImageUploader({
                   onClick={() => addUrls(urlInput)}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-brand-700 disabled:opacity-50"
                 >
-                  <Plus size={16} /> Thêm tất cả URL
+                  <Plus size={16} /> Thêm tất cả
                 </button>
               </div>
             </div>
@@ -332,7 +322,7 @@ export default function ImageUploader({
                     addUrls(urlInput);
                   }
                 }}
-                placeholder="https://res.cloudinary.com/..."
+                placeholder="https://example.com/phong.jpg"
                 className="input flex-1 bg-white"
               />
               <button
@@ -359,7 +349,6 @@ export default function ImageUploader({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
           {images.map(img => {
             const isBroken = brokenIds.has(img.id);
-            const isCloudinaryUrl = /res\.cloudinary\.com/i.test(img.url || '');
             return (
               <div
                 key={img.id}
@@ -373,7 +362,7 @@ export default function ImageUploader({
                       <div>
                         <ImageOff size={28} className="mx-auto text-rose-400" />
                         <p className="mt-1.5 text-[11px] font-semibold text-rose-600">
-                          Không tải được ảnh từ URL này
+                          Không tải được ảnh này
                         </p>
                       </div>
                     </div>
@@ -389,12 +378,6 @@ export default function ImageUploader({
                   {img.is_cover && (
                     <span className="absolute left-2 top-2 inline-flex items-center gap-1 rounded-full bg-brand-600 px-2.5 py-0.5 text-[11px] font-bold text-white shadow">
                       <Star size={11} fill="currentColor" /> Ảnh bìa
-                    </span>
-                  )}
-
-                  {isCloudinaryUrl && (
-                    <span className="absolute right-2 top-2 rounded-full bg-slate-950/70 px-2 py-0.5 text-[10px] font-bold text-white backdrop-blur">
-                      Cloudinary
                     </span>
                   )}
                 </div>
@@ -434,7 +417,7 @@ export default function ImageUploader({
         </div>
       ) : (
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
-          Gợi ý: Tải ảnh trực tiếp từ thiết bị để tự động đẩy lên Cloudinary, hoặc chuyển sang tab &ldquo;Dán URL ảnh&rdquo; nếu đã có link sẵn.
+          Gợi ý: Tin có nhiều ảnh rõ nét (phòng ngủ, nhà vệ sinh, bếp, lối vào) sẽ dễ thu hút người thuê hơn.
         </div>
       )}
     </div>

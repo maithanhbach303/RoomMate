@@ -9,9 +9,8 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import db from './db.js';
 import { auth, optionalAuth } from './middleware.js';
-import { maskPhoneNumber } from './auth/phoneUtils.js';
-import { createTwilioVerifyProvider, getOtpProviderStatus } from './auth/twilioVerify.js';
-import { RESEND_COOLDOWN_SECONDS, createOtpService } from './auth/otpService.js';
+import { createEmailMailer, getEmailOtpStatus } from './auth/emailMailer.js';
+import { OTP_TTL_MINUTES, RESEND_COOLDOWN_SECONDS, createEmailOtpService } from './auth/emailOtpService.js';
 import { attachSocketServer } from './chat/socketServer.js';
 import {
   getConversationMessages,
@@ -72,10 +71,10 @@ const socketCtx = attachSocketServer(server, {
   clientOrigins: CLIENT_ORIGINS
 });
 
-const twilioProvider = createTwilioVerifyProvider();
-const otpService = createOtpService({
+const emailMailer = createEmailMailer();
+const otpService = createEmailOtpService({
   db,
-  provider: twilioProvider,
+  mailer: emailMailer,
   jwtSecret: SECRET
 });
 
@@ -85,9 +84,8 @@ const publicUser = u => ({
   id: u.id,
   name: u.name,
   email: u.email,
-  phone_number_masked: maskPhoneNumber(u.phone_number),
-  phone_verified: Boolean(u.phone_verified),
-  phone_verified_at: u.phone_verified_at || null
+  email_verified: Boolean(u.email_verified),
+  email_verified_at: u.email_verified_at || null
 });
 const tokenFor = u => jwt.sign({ id: u.id, email: u.email }, SECRET, { expiresIn: '7d' });
 const getUser = async id => db.from('users').select('*').eq('id', id).maybeSingle();
@@ -96,25 +94,25 @@ const isOwnerOf = (listing, userId) =>
 const getClientIp = req =>
   String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || 'unknown';
 
-async function requireVerifiedPhone(userId, actionLabel = 'thực hiện thao tác này') {
+async function requireVerifiedEmail(userId, actionLabel = 'thực hiện thao tác này') {
   const { data: u, error } = await db
     .from('users')
-    .select('id,phone_verified')
+    .select('id,email_verified')
     .eq('id', userId)
     .maybeSingle();
   if (error || !u) return { ok: false, status: 401, error: 'Không thể xác thực tài khoản.' };
-  if (!u.phone_verified) {
+  if (!u.email_verified) {
     return {
       ok: false,
       status: 403,
-      code: 'PHONE_VERIFICATION_REQUIRED',
-      error: `Vui lòng xác minh số điện thoại bằng mã OTP trước khi ${actionLabel}.`
+      code: 'EMAIL_VERIFICATION_REQUIRED',
+      error: `Vui lòng xác minh địa chỉ email bằng mã OTP trước khi ${actionLabel}.`
     };
   }
   return { ok: true };
 }
 
-const LISTING_SELECT = '*,users!listings_landlord_id_fkey(id,name,created_at,phone_verified)';
+const LISTING_SELECT = '*,users!listings_landlord_id_fkey(id,name,created_at,email_verified)';
 
 // Health check
 app.get('/api/health', async (_req, res) => {
@@ -136,52 +134,45 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
-// ==================== AUTH & SMS OTP ====================
+// ==================== AUTH & EMAIL OTP ====================
 app.get('/api/auth/otp-status', (_req, res) => {
   return res.json({
-    ...getOtpProviderStatus(),
+    ...getEmailOtpStatus(),
+    expires_in_seconds: OTP_TTL_MINUTES * 60,
     resend_cooldown_seconds: RESEND_COOLDOWN_SECONDS
   });
 });
 
 app.post('/api/auth/send-otp', optionalAuth, async (req, res) => {
-  const { phone, phone_number, country_code = '+84', purpose = 'register' } = req.body || {};
+  const { email, purpose = 'register' } = req.body || {};
   try {
     const result = await otpService.sendOtp({
-      rawPhone: phone ?? phone_number,
-      countryCode: country_code,
+      rawEmail: email,
       purpose,
       userId: req.user?.id || null,
       ip: getClientIp(req)
     });
     return res.status(200).json(result);
   } catch (err) {
-    return fail(res, err.message || 'Không thể gửi mã OTP.', err.status || 500, {
+    return fail(res, err.message || 'Không thể gửi mã OTP email.', err.status || 500, {
       ...(err.retry_after !== undefined ? { retry_after: err.retry_after } : {})
     });
   }
 });
 
 app.post('/api/auth/resend-otp', optionalAuth, async (req, res) => {
-  const {
-    session_id,
-    phone,
-    phone_number,
-    country_code = '+84',
-    purpose = 'register'
-  } = req.body || {};
+  const { session_id, email, purpose = 'register' } = req.body || {};
   try {
     const result = await otpService.resendOtp({
       sessionId: session_id,
-      rawPhone: phone ?? phone_number,
-      countryCode: country_code,
+      rawEmail: email,
       purpose,
       userId: req.user?.id || null,
       ip: getClientIp(req)
     });
     return res.status(200).json(result);
   } catch (err) {
-    return fail(res, err.message || 'Không thể gửi lại mã OTP.', err.status || 500, {
+    return fail(res, err.message || 'Không thể gửi lại mã OTP email.', err.status || 500, {
       ...(err.retry_after !== undefined ? { retry_after: err.retry_after } : {})
     });
   }
@@ -207,7 +198,7 @@ app.post('/api/auth/verify-otp', optionalAuth, async (req, res) => {
 });
 
 app.post('/api/auth/register', async (req, res) => {
-  const { name, email, password, confirm_password, phone_verification_token } = req.body || {};
+  const { name, email, password, confirm_password, email_verification_token } = req.body || {};
   if (!name?.trim() || !email?.trim() || !password || password.length < 8) {
     return fail(res, 'Nhập tên, email và mật khẩu ít nhất 8 ký tự.', 400);
   }
@@ -224,36 +215,33 @@ app.post('/api/auth/register', async (req, res) => {
   if (lookupError) return fail(res, 'Không thể kiểm tra tài khoản.');
   if (existing) return fail(res, 'Email này đã được sử dụng.', 409);
 
-  // Verify signed OTP proof issued by backend /api/auth/verify-otp (never trust frontend flags)
-  let verifiedPhone;
+  // Verify signed email OTP proof issued by backend /api/auth/verify-otp
+  let verifiedEmail;
   try {
-    verifiedPhone = await otpService.consumeRegistrationProof(phone_verification_token);
+    verifiedEmail = await otpService.consumeRegistrationProof(email_verification_token, normalized);
   } catch (err) {
-    return fail(res, err.message || 'Số điện thoại chưa được xác minh.', err.status || 400);
+    return fail(res, err.message || 'Email chưa được xác minh bằng mã OTP.', err.status || 400);
   }
 
   const { data: user, error } = await db
     .from('users')
     .insert({
       name: name.trim(),
-      email: normalized,
+      email: verifiedEmail.email,
       password_hash: await bcrypt.hash(password, 12),
-      phone_number: verifiedPhone.phoneNumber,
-      phone_verified: true,
-      phone_verified_at: verifiedPhone.verifiedAt
+      email_verified: true,
+      email_verified_at: verifiedEmail.verifiedAt
     })
     .select()
     .single();
   if (error) {
     if (error.code === '23505') {
-      return fail(res, 'Email hoặc số điện thoại này đã được sử dụng.', 409);
+      return fail(res, 'Email này đã được sử dụng.', 409);
     }
     return fail(res, 'Không thể tạo tài khoản.');
   }
 
-  const { error: profileError } = await db
-    .from('profiles')
-    .insert({ user_id: user.id, phone: verifiedPhone.phoneNumber });
+  const { error: profileError } = await db.from('profiles').insert({ user_id: user.id });
   if (profileError) {
     await db.from('users').delete().eq('id', user.id);
     return fail(res, 'Không thể tạo hồ sơ tài khoản.');
@@ -537,9 +525,9 @@ app.post('/api/listings', auth, async (req, res) => {
     targetStatus = AUTO_APPROVE_LISTINGS ? 'ACTIVE' : 'PENDING';
   }
 
-  // Drafts allowed without phone verification; publishing requires verified phone.
+  // Drafts allowed without email verification; publishing requires verified email.
   if (targetStatus !== 'DRAFT') {
-    const gate = await requireVerifiedPhone(req.user.id, 'đăng tin cho thuê phòng');
+    const gate = await requireVerifiedEmail(req.user.id, 'đăng tin cho thuê phòng');
     if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
   }
 
@@ -614,7 +602,7 @@ async function handleUpdateListing(req, res) {
       existing.status !== 'ACTIVE' &&
       existing.status !== 'PENDING'
     ) {
-      const gate = await requireVerifiedPhone(req.user.id, 'hiển thị tin đăng công khai');
+      const gate = await requireVerifiedEmail(req.user.id, 'hiển thị tin đăng công khai');
       if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
     }
     nextStatus = effective;
@@ -714,7 +702,7 @@ app.patch('/api/listings/:id/status', auth, async (req, res) => {
   }
 
   if (nextStatus === 'ACTIVE' || nextStatus === 'PENDING') {
-    const gate = await requireVerifiedPhone(req.user.id, 'hiển thị tin đăng công khai');
+    const gate = await requireVerifiedEmail(req.user.id, 'hiển thị tin đăng công khai');
     if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
 
     const check = validateListingPayload(existing, { isDraft: false });
@@ -1094,7 +1082,7 @@ app.get('/api/profile/me', auth, async (req, res) => {
     await Promise.all([
       db
         .from('users')
-        .select('name,email,phone_number,phone_verified,phone_verified_at')
+        .select('name,email,email_verified,email_verified_at')
         .eq('id', req.user.id)
         .single(),
       db.from('profiles').select('*').eq('user_id', req.user.id).maybeSingle()
@@ -1105,17 +1093,15 @@ app.get('/api/profile/me', auth, async (req, res) => {
       ...(profile || {}),
       name: user.name,
       email: user.email,
-      phone_number_masked: maskPhoneNumber(user.phone_number),
-      phone_verified: Boolean(user.phone_verified),
-      phone_verified_at: user.phone_verified_at || null
+      email_verified: Boolean(user.email_verified),
+      email_verified_at: user.email_verified_at || null
     }
   });
 });
 
 app.put('/api/profile/me', auth, async (req, res) => {
-  // Note: NEVER allow updating phone_verified / phone_verified_at / verified phone_number here.
-  // Phone number changes MUST go through /api/auth/send-otp & /api/auth/verify-otp.
-  const { name, gender, occupation, bio, habits } = req.body || {};
+  // Never allow client to modify email_verified / email_verified_at directly.
+  const { name, phone, gender, occupation, bio, habits } = req.body || {};
   if (name?.trim()) {
     const { error } = await db
       .from('users')
@@ -1126,6 +1112,7 @@ app.put('/api/profile/me', auth, async (req, res) => {
   const { error } = await db.from('profiles').upsert(
     {
       user_id: req.user.id,
+      phone: phone || '',
       gender: gender || '',
       occupation: occupation || '',
       bio: bio || '',
@@ -1164,7 +1151,7 @@ app.post('/api/conversations', auth, async (req, res) => {
         .maybeSingle();
 
       if (!existingConv) {
-        const gate = await requireVerifiedPhone(req.user.id, 'bắt đầu cuộc trò chuyện mới');
+        const gate = await requireVerifiedEmail(req.user.id, 'bắt đầu cuộc trò chuyện mới');
         if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
       }
     }
@@ -1302,7 +1289,7 @@ app.post('/api/messages', auth, async (req, res) => {
         .eq('user_b_id', userB)
         .maybeSingle();
       if (!existingConv) {
-        const gate = await requireVerifiedPhone(req.user.id, 'bắt đầu cuộc trò chuyện mới');
+        const gate = await requireVerifiedEmail(req.user.id, 'bắt đầu cuộc trò chuyện mới');
         if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
       }
     }
@@ -1348,6 +1335,74 @@ app.post('/api/messages', auth, async (req, res) => {
   } catch (err) {
     return fail(res, err.message || 'Không thể gửi tin nhắn.', err.status || 500);
   }
+});
+
+// ==================== UNREAD COUNT & E2EE CRYPTO KEYS (from main) ====================
+app.get('/api/unread-count', auth, async (req, res) => {
+  const { count, error } = await db
+    .from('messages')
+    .select('id', { count: 'exact', head: true })
+    .eq('receiver_id', req.user.id)
+    .neq('status', 'READ');
+  if (error) return fail(res, 'Không thể tải số tin nhắn chưa đọc.');
+  return res.json({ count: count || 0 });
+});
+
+// E2EE: máy chủ chỉ lưu khóa công khai và bản khóa riêng đã được mã hóa bằng Recovery Key.
+app.get('/api/crypto/keys/me', auth, async (req, res) => {
+  const { data, error } = await db
+    .from('user_crypto_keys')
+    .select('*')
+    .eq('user_id', req.user.id)
+    .maybeSingle();
+  if (error) return fail(res, 'Không thể tải thông tin khóa mã hóa.');
+  return res.json({ keys: data || null });
+});
+
+app.get('/api/crypto/keys/:userId', auth, async (req, res) => {
+  if (!isValidUuid(req.params.userId)) {
+    return fail(res, 'Mã người dùng không hợp lệ.', 400);
+  }
+  const { data, error } = await db
+    .from('user_crypto_keys')
+    .select('user_id,box_public_key,sign_public_key,key_version')
+    .eq('user_id', req.params.userId)
+    .maybeSingle();
+  if (error) return fail(res, 'Không thể tải khóa công khai.');
+  if (!data) return fail(res, 'Người dùng chưa thiết lập mã hóa đầu cuối.', 404);
+  return res.json({ keys: data });
+});
+
+app.post('/api/crypto/keys', auth, async (req, res) => {
+  const b = req.body || {};
+  const fields = [
+    'box_public_key',
+    'sign_public_key',
+    'encrypted_private_bundle',
+    'recovery_salt',
+    'recovery_nonce'
+  ];
+  if (fields.some(k => typeof b[k] !== 'string' || !b[k].length) || b.key_version !== 1) {
+    return fail(res, 'Thông tin khóa mã hóa không hợp lệ.', 400);
+  }
+  const { data: existing, error: lookupError } = await db
+    .from('user_crypto_keys')
+    .select('user_id')
+    .eq('user_id', req.user.id)
+    .maybeSingle();
+  if (lookupError) return fail(res, 'Không thể kiểm tra khóa mã hóa.');
+  if (existing) {
+    return fail(res, 'Tài khoản đã có bộ khóa mã hóa. Không thể ghi đè khóa hiện tại.', 409);
+  }
+  const { error } = await db
+    .from('user_crypto_keys')
+    .insert({
+      user_id: req.user.id,
+      ...Object.fromEntries(fields.map(k => [k, b[k]])),
+      key_version: 1
+    });
+  if (error) return fail(res, 'Không thể lưu khóa mã hóa.');
+  return res.status(201).json({ ok: true });
 });
 
 app.use((err, _req, res, _next) => {

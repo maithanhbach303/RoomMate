@@ -1,32 +1,30 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeft, CheckCircle2, Loader2, RefreshCw } from 'lucide-react';
 import { apiCall } from '../../lib/api';
+import EmailVerificationBadge from './EmailVerificationBadge';
 import OtpInput from './OtpInput';
-import PhoneInput, { validateClientPhone } from './PhoneInput';
-import PhoneVerificationBadge from './PhoneVerificationBadge';
 
 /**
- * Two-step registration flow with SMS OTP verification:
- * Step 1: Name, Email, Phone (+84), Password, Confirm Password -> Send OTP
+ * Two-step registration flow with 6-digit Email OTP verification (Nodemailer + Gmail SMTP):
+ * Step 1: Name, Email, Password, Confirm Password -> Send OTP email
  * Step 2: 6-digit OTP -> Verify OTP -> Complete account registration
  */
 export default function RegisterForm({ onSuccess, onSwitchToLogin }) {
   const [step, setStep] = useState(1); // 1: info, 2: otp
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
-  const [countryCode, setCountryCode] = useState('+84');
-  const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
 
   const [sessionId, setSessionId] = useState('');
-  const [phoneMasked, setPhoneMasked] = useState('');
+  const [emailMasked, setEmailMasked] = useState('');
   const [otp, setOtp] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const [mockMode, setMockMode] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [infoMsg, setInfoMsg] = useState('');
 
   useEffect(() => {
     if (cooldown <= 0) return undefined;
@@ -37,11 +35,12 @@ export default function RegisterForm({ onSuccess, onSwitchToLogin }) {
   async function handleStep1Submit(e) {
     e.preventDefault();
     setError('');
+    setInfoMsg('');
 
     if (!name.trim()) return setError('Vui lòng nhập họ và tên.');
-    if (!email.trim()) return setError('Vui lòng nhập email.');
-    const phoneErr = validateClientPhone(phone, countryCode);
-    if (phoneErr) return setError(phoneErr);
+    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      return setError('Vui lòng nhập địa chỉ email hợp lệ.');
+    }
     if (password.length < 8) return setError('Mật khẩu phải có ít nhất 8 ký tự.');
     if (password !== confirmPassword) return setError('Mật khẩu xác nhận chưa khớp.');
 
@@ -50,19 +49,19 @@ export default function RegisterForm({ onSuccess, onSwitchToLogin }) {
       const data = await apiCall('/auth/send-otp', {
         method: 'POST',
         body: JSON.stringify({
-          phone,
-          country_code: countryCode,
+          email: email.trim().toLowerCase(),
           purpose: 'register'
         })
       });
       setSessionId(data.session_id);
-      setPhoneMasked(data.phone_masked);
+      setEmailMasked(data.email_masked);
       setCooldown(data.resend_after || 60);
       setMockMode(Boolean(data.mock_mode));
       setOtp('');
       setStep(2);
+      setInfoMsg(`Đã gửi mã OTP gồm 6 chữ số đến ${data.email_masked}.`);
     } catch (err) {
-      setError(err.message || 'Không thể gửi mã OTP.');
+      setError(err.message || 'Không thể gửi mã OTP qua email.');
       if (err.retry_after) setCooldown(err.retry_after);
     } finally {
       setBusy(false);
@@ -72,14 +71,14 @@ export default function RegisterForm({ onSuccess, onSwitchToLogin }) {
   async function handleResend() {
     if (cooldown > 0 || busy) return;
     setError('');
+    setInfoMsg('');
     setBusy(true);
     try {
       const data = await apiCall('/auth/resend-otp', {
         method: 'POST',
         body: JSON.stringify({
           session_id: sessionId,
-          phone,
-          country_code: countryCode,
+          email: email.trim().toLowerCase(),
           purpose: 'register'
         })
       });
@@ -87,6 +86,7 @@ export default function RegisterForm({ onSuccess, onSwitchToLogin }) {
       setCooldown(data.resend_after || 60);
       setMockMode(Boolean(data.mock_mode));
       setOtp('');
+      setInfoMsg('Đã gửi lại mã OTP mới vào email của bạn.');
     } catch (err) {
       setError(err.message || 'Không thể gửi lại mã OTP.');
       if (err.retry_after) setCooldown(err.retry_after);
@@ -98,27 +98,28 @@ export default function RegisterForm({ onSuccess, onSwitchToLogin }) {
   async function handleVerifyAndRegister(e) {
     e.preventDefault();
     setError('');
+    setInfoMsg('');
     if (!/^\d{6}$/.test(otp)) {
       return setError('Vui lòng nhập đầy đủ 6 chữ số mã OTP.');
     }
 
     setBusy(true);
     try {
-      // 1. Verify OTP on backend (Twilio Verify)
+      // 1. Verify OTP hash on backend
       const verified = await apiCall('/auth/verify-otp', {
         method: 'POST',
         body: JSON.stringify({ session_id: sessionId, code: otp })
       });
 
-      // 2. Complete registration using backend-signed verification proof
+      // 2. Complete registration using backend-signed email proof token
       const registered = await apiCall('/auth/register', {
         method: 'POST',
         body: JSON.stringify({
           name: name.trim(),
-          email: email.trim(),
+          email: email.trim().toLowerCase(),
           password,
           confirm_password: confirmPassword,
-          phone_verification_token: verified.verification_token
+          email_verification_token: verified.verification_token
         })
       });
 
@@ -140,21 +141,29 @@ export default function RegisterForm({ onSuccess, onSwitchToLogin }) {
             onClick={() => {
               setStep(1);
               setError('');
+              setInfoMsg('');
             }}
             className="inline-flex items-center gap-1 text-xs font-bold text-slate-500 hover:text-slate-800"
           >
             <ArrowLeft size={14} /> Chỉnh sửa thông tin
           </button>
-          <PhoneVerificationBadge status="pending" size="xs" />
+          <EmailVerificationBadge status="pending" size="xs" />
         </div>
 
         <p className="text-sm text-slate-600">
-          Chúng tôi đã gửi mã xác minh 6 chữ số tới số <strong>{phoneMasked}</strong>.
+          Nhập mã xác minh 6 chữ số đã gửi tới <strong>{emailMasked}</strong>. Mã hết hạn sau <strong>5 phút</strong>.
         </p>
 
         {mockMode && (
           <div className="rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-800">
-            Chế độ phát triển (Mock SMS): nhập mã test do server cấu hình (mặc định: <code>123456</code>).
+            Chế độ phát triển (Mock Email): sử dụng mã test do server cấu hình (<code>OTP_DEV_CODE</code>).
+          </div>
+        )}
+
+        {infoMsg && !error && (
+          <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-700">
+            <CheckCircle2 size={15} className="mt-0.5 shrink-0" />
+            <span>{infoMsg}</span>
           </div>
         )}
 
@@ -205,30 +214,19 @@ export default function RegisterForm({ onSuccess, onSwitchToLogin }) {
       </label>
 
       <label className="block">
-        <span className="mb-1.5 block text-sm font-bold text-slate-700">Email</span>
+        <span className="mb-1.5 block text-sm font-bold text-slate-700">Email (nhận mã OTP)</span>
         <input
           required
           type="email"
           value={email}
-          onChange={e => setEmail(e.target.value)}
+          onChange={e => {
+            setEmail(e.target.value);
+            if (error) setError('');
+          }}
           placeholder="you@example.com"
           className="input"
         />
       </label>
-
-      <div className="block">
-        <span className="mb-1.5 block text-sm font-bold text-slate-700">Số điện thoại (nhận OTP)</span>
-        <PhoneInput
-          countryCode={countryCode}
-          onCountryCodeChange={setCountryCode}
-          value={phone}
-          onChange={v => {
-            setPhone(v);
-            if (error) setError('');
-          }}
-          disabled={busy}
-        />
-      </div>
 
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="block">

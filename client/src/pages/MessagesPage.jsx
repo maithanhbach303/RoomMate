@@ -14,7 +14,7 @@ export default function MessagesPage({
   initialPartnerId = null,
   onClearInitialPartner,
   onRequireLogin,
-  onRequirePhoneVerification,
+  onRequireEmailVerification,
   onNotify
 }) {
   const chat = useChat({
@@ -23,7 +23,7 @@ export default function MessagesPage({
     connected,
     reconnectCount,
     initialPartnerId,
-    onRequirePhoneVerification
+    onRequireEmailVerification
   });
 
   useEffect(() => {

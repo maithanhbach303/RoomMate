@@ -30,11 +30,7 @@ export async function apiCall(path, opts = {}) {
   return data;
 }
 
-/**
- * Uploads selected image files through the Express backend to Cloudinary.
- * Returns { images: [{ id, url, public_id, is_cover, name }] }.
- */
-export async function uploadImagesToCloudinary(files) {
+export async function uploadImages(files) {
   const formData = new FormData();
   files.forEach(file => {
     formData.append('images', file);

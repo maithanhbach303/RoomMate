@@ -613,7 +613,7 @@ export default function ListingForm({
             <div>
               <h2 className="text-xl font-black text-slate-900">Hình ảnh phòng trọ</h2>
               <p className="mt-1 text-sm text-slate-500">
-                Tải ảnh lên Cloudinary để tự động lấy URL HTTPS lưu vào tin đăng, hoặc dán URL có sẵn.
+                Tải ảnh thực tế từ thiết bị hoặc dán link ảnh có sẵn. Bạn có thể chọn 1 ảnh làm ảnh bìa.
               </p>
             </div>
             <ImageUploader
