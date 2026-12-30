@@ -166,6 +166,17 @@ async function run() {
     console.log('✅ Bảng public.notifications: đầy đủ cột Notification Center.');
   }
 
+  // 3e. Check review & rating tables
+  for (const tbl of ['listing_reviews', 'review_images', 'review_replies', 'review_reports']) {
+    const { error } = await db.from(tbl).select('id').limit(1);
+    if (error) {
+      console.error(`❌ Bảng public.${tbl} chưa sẵn sàng:`, error.message);
+      hasError = true;
+    } else {
+      console.log(`✅ Bảng public.${tbl}: sẵn sàng.`);
+    }
+  }
+
   if (hasError) {
     console.log('\n👉 Hãy chạy các file migration trong Supabase Dashboard → SQL Editor:');
     console.log('   - supabase/migrations/20261222_landlord_listings.sql');
@@ -173,6 +184,7 @@ async function run() {
     console.log('   - supabase/migrations/20261229_email_verification.sql');
     console.log('   - supabase/migrations/20261231_viewing_appointments.sql');
     console.log('   - supabase/migrations/20261231_notification_center.sql');
+    console.log('   - supabase/migrations/20261231_reviews.sql');
     process.exit(1);
   }
 

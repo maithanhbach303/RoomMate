@@ -13,6 +13,7 @@ import { createEmailMailer, getEmailOtpStatus } from './auth/emailMailer.js';
 import { OTP_TTL_MINUTES, RESEND_COOLDOWN_SECONDS, createEmailOtpService } from './auth/emailOtpService.js';
 import { attachSocketServer } from './chat/socketServer.js';
 import { createAppointmentService, formatVNTime } from './appointments/appointmentService.js';
+import { createReviewService } from './reviews/reviewService.js';
 import {
   createAndEmitNotification,
   deleteNotification,
@@ -87,6 +88,7 @@ const otpService = createEmailOtpService({
   jwtSecret: SECRET
 });
 const appointmentService = createAppointmentService();
+const reviewService = createReviewService();
 
 const fail = (res, error, status = 500, extra = {}) =>
   res.status(status).json({ error, ...extra });
@@ -1635,6 +1637,143 @@ app.patch('/api/landlord/appointments/:id/complete', auth, async (req, res) => {
     return res.json({ appointment });
   } catch (err) {
     return fail(res, err.message || 'Không thể hoàn thành lịch hẹn.', err.status || 500);
+  }
+});
+
+// ==================== REVIEWS & RATINGS ====================
+app.get('/api/listings/:id/reviews', optionalAuth, async (req, res) => {
+  try {
+    const result = await reviewService.listReviewsForListing(db, req.params.id, {
+      sort: req.query.sort || 'newest',
+      viewerId: req.user?.id || null
+    });
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải đánh giá.', err.status || 500);
+  }
+});
+
+app.post('/api/listings/:id/reviews', auth, async (req, res) => {
+  const { rating, content = '', images = [] } = req.body || {};
+  try {
+    const { review, landlord_id, listing_title } = await reviewService.createReview(db, {
+      listingId: req.params.id,
+      reviewerId: req.user.id,
+      rating,
+      content,
+      images
+    });
+
+    createAndEmitNotification(db, socketCtx.io, {
+      userId: landlord_id,
+      actorId: req.user.id,
+      type: 'listing_reviewed',
+      title: 'Phòng trọ nhận được đánh giá mới',
+      content: `${review.reviewer_name} đã đánh giá ${review.rating}★ cho "${listing_title}".`,
+      referenceId: req.params.id,
+      referenceType: 'listing',
+      data: { listing_id: req.params.id, review_id: review.id },
+      dedupeKey: `review:${review.id}`
+    }).catch(() => {});
+
+    return res.status(201).json({ review });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi đánh giá.', err.status || 500, {
+      ...(err.code ? { code: err.code } : {})
+    });
+  }
+});
+
+app.patch('/api/reviews/:id', auth, async (req, res) => {
+  const { rating, content, images } = req.body || {};
+  try {
+    const review = await reviewService.updateReview(db, {
+      reviewId: req.params.id,
+      reviewerId: req.user.id,
+      rating,
+      content,
+      images
+    });
+    return res.json({ review });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể cập nhật đánh giá.', err.status || 500);
+  }
+});
+
+app.delete('/api/reviews/:id', auth, async (req, res) => {
+  try {
+    const result = await reviewService.deleteReview(db, {
+      reviewId: req.params.id,
+      reviewerId: req.user.id
+    });
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể xóa đánh giá.', err.status || 500);
+  }
+});
+
+app.post('/api/reviews/:id/reply', auth, async (req, res) => {
+  try {
+    const { reply, reviewer_id, listing_id, listing_title } = await reviewService.createReply(db, {
+      reviewId: req.params.id,
+      landlordId: req.user.id,
+      content: req.body?.content
+    });
+
+    createAndEmitNotification(db, socketCtx.io, {
+      userId: reviewer_id,
+      actorId: req.user.id,
+      type: 'review_replied',
+      title: 'Chủ trọ đã phản hồi đánh giá của bạn',
+      content: `${reply.landlord_name} đã trả lời nhận xét của bạn về "${listing_title}".`,
+      referenceId: listing_id,
+      referenceType: 'listing',
+      data: { listing_id, review_id: req.params.id },
+      dedupeKey: `review_reply:${reply.id}`
+    }).catch(() => {});
+
+    return res.status(201).json({ reply });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi phản hồi.', err.status || 500);
+  }
+});
+
+app.patch('/api/reviews/:id/reply', auth, async (req, res) => {
+  try {
+    const reply = await reviewService.updateReply(db, {
+      reviewId: req.params.id,
+      landlordId: req.user.id,
+      content: req.body?.content
+    });
+    return res.json({ reply });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể cập nhật phản hồi.', err.status || 500);
+  }
+});
+
+app.delete('/api/reviews/:id/reply', auth, async (req, res) => {
+  try {
+    const result = await reviewService.deleteReply(db, {
+      reviewId: req.params.id,
+      landlordId: req.user.id
+    });
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể xóa phản hồi.', err.status || 500);
+  }
+});
+
+app.post('/api/reviews/:id/report', auth, async (req, res) => {
+  try {
+    const report = await reviewService.reportReview(db, {
+      reviewId: req.params.id,
+      reporterId: req.user.id,
+      reason: req.body?.reason,
+      description: req.body?.description || ''
+    });
+    return res.status(201).json({ report });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi báo cáo.', err.status || 500);
   }
 });
 

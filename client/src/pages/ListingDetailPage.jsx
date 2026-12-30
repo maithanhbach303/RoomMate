@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import ListingStatusBadge from '../components/ListingStatusBadge';
 import EmailVerificationBadge from '../components/auth/EmailVerificationBadge';
+import ReviewSection from '../components/reviews/ReviewSection';
 import { apiCall } from '../lib/api';
 import { buildFullAddress, formatDate, money } from '../lib/constants';
 
@@ -36,6 +37,8 @@ export default function ListingDetailPage({
   onToggleFavorite,
   onOpenChat,
   onBookAppointment,
+  onRequireLogin,
+  onNotify,
   onNavigate
 }) {
   const [item, setItem] = useState(null);
@@ -336,6 +339,15 @@ export default function ListingDetailPage({
               </p>
             </div>
           </div>
+
+          {/* Reviews & Ratings */}
+          <ReviewSection
+            listingId={item.id}
+            user={user}
+            isLandlordOwner={isOwner}
+            onRequireLogin={onRequireLogin}
+            onNotify={onNotify}
+          />
         </div>
 
         {/* Right sticky sidebar */}

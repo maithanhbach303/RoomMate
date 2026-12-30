@@ -708,6 +708,8 @@ function App() {
             onToggleFavorite={handleToggleFavorite}
             onOpenChat={handleOpenChat}
             onBookAppointment={handleBookAppointment}
+            onRequireLogin={() => openLoginModal(`/listings/${route.id}`)}
+            onNotify={notify}
             onNavigate={navigate}
           />
         ) : route.name === 'messages' ? (
