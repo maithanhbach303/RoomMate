@@ -14,6 +14,7 @@ import { OTP_TTL_MINUTES, RESEND_COOLDOWN_SECONDS, createEmailOtpService } from 
 import { attachSocketServer } from './chat/socketServer.js';
 import { createAppointmentService, formatVNTime } from './appointments/appointmentService.js';
 import { createReviewService } from './reviews/reviewService.js';
+import { createRoommateService } from './roommate/roommateService.js';
 import {
   createAndEmitNotification,
   deleteNotification,
@@ -89,6 +90,7 @@ const otpService = createEmailOtpService({
 });
 const appointmentService = createAppointmentService();
 const reviewService = createReviewService();
+const roommateService = createRoommateService();
 
 const fail = (res, error, status = 500, extra = {}) =>
   res.status(status).json({ error, ...extra });
@@ -1774,6 +1776,370 @@ app.post('/api/reviews/:id/report', auth, async (req, res) => {
     return res.status(201).json({ report });
   } catch (err) {
     return fail(res, err.message || 'Không thể gửi báo cáo.', err.status || 500);
+  }
+});
+
+// ==================== ROOMMATE MATCHING ====================
+app.get('/api/roommate/profile/me', auth, async (req, res) => {
+  try {
+    const profile = await roommateService.getMyProfile(db, req.user.id);
+    return res.json({ profile });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải hồ sơ tìm bạn.', err.status || 500);
+  }
+});
+
+app.post('/api/roommate/profile', auth, async (req, res) => {
+  try {
+    const profile = await roommateService.createOrUpsertProfile(db, req.user.id, req.body || {});
+    return res.status(201).json({ profile });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tạo hồ sơ tìm bạn.', err.status || 500);
+  }
+});
+
+app.patch('/api/roommate/profile', auth, async (req, res) => {
+  try {
+    const profile = await roommateService.updateProfile(db, req.user.id, req.body || {});
+    return res.json({ profile });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể cập nhật hồ sơ tìm bạn.', err.status || 500);
+  }
+});
+
+app.patch('/api/roommate/profile/status', auth, async (req, res) => {
+  try {
+    const profile = await roommateService.updateProfileStatus(db, req.user.id, req.body || {});
+    return res.json({ profile });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể cập nhật trạng thái hồ sơ.', err.status || 500);
+  }
+});
+
+app.delete('/api/roommate/profile', auth, async (req, res) => {
+  try {
+    const result = await roommateService.deleteProfile(db, req.user.id);
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể xóa hồ sơ tìm bạn.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/discover', optionalAuth, async (req, res) => {
+  try {
+    const result = await roommateService.discoverProfiles(db, req.user?.id || null, req.query || {});
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải danh sách hồ sơ.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/profiles/:id', optionalAuth, async (req, res) => {
+  try {
+    const result = await roommateService.getProfileById(db, req.params.id, req.user?.id || null);
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải chi tiết hồ sơ.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/matches', auth, async (req, res) => {
+  try {
+    const result = await roommateService.getMatches(db, req.user.id);
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải danh sách gợi ý phù hợp.', err.status || 500);
+  }
+});
+
+app.post('/api/roommate/requests', auth, async (req, res) => {
+  try {
+    const { request } = await roommateService.sendRequest(db, {
+      senderId: req.user.id,
+      receiverId: req.body?.receiver_id,
+      message: req.body?.message || ''
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: request.receiver_id,
+      actorId: req.user.id,
+      type: 'roommate_request',
+      title: 'Lời mời kết nối bạn ở cùng',
+      content: `${request.sender_name} đã gửi cho bạn lời mời kết nối ở cùng.`,
+      referenceId: request.id,
+      referenceType: 'roommate',
+      data: { request_id: request.id, sender_id: req.user.id },
+      dedupeKey: `roommate_request:${request.id}`
+    });
+
+    return res.status(201).json({ request });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi lời mời kết nối.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/requests/received', auth, async (req, res) => {
+  try {
+    const items = await roommateService.listRequests(db, req.user.id, 'received');
+    return res.json({ items });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải lời mời nhận được.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/requests/sent', auth, async (req, res) => {
+  try {
+    const items = await roommateService.listRequests(db, req.user.id, 'sent');
+    return res.json({ items });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải lời mời đã gửi.', err.status || 500);
+  }
+});
+
+app.patch('/api/roommate/requests/:id/accept', auth, async (req, res) => {
+  try {
+    const result = await roommateService.acceptRequest(db, {
+      requestId: req.params.id,
+      userId: req.user.id
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: result.sender_id,
+      actorId: req.user.id,
+      type: 'roommate_accepted',
+      title: 'Lời mời kết nối được chấp nhận',
+      content: `${result.accepter_name} đã đồng ý kết nối ở cùng với bạn.`,
+      referenceId: result.connection.id,
+      referenceType: 'roommate',
+      data: {
+        connection_id: result.connection.id,
+        conversation_id: result.conversation_id
+      },
+      dedupeKey: `roommate_accepted:${req.params.id}`
+    });
+
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể chấp nhận lời mời.', err.status || 500);
+  }
+});
+
+app.patch('/api/roommate/requests/:id/reject', auth, async (req, res) => {
+  try {
+    const result = await roommateService.rejectRequest(db, {
+      requestId: req.params.id,
+      userId: req.user.id
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: result.sender_id,
+      actorId: req.user.id,
+      type: 'roommate_rejected',
+      title: 'Lời mời kết nối chưa được chấp nhận',
+      content: `${result.rejecter_name} đã từ chối lời mời kết nối ở cùng của bạn.`,
+      referenceId: req.params.id,
+      referenceType: 'roommate',
+      data: { request_id: req.params.id },
+      dedupeKey: `roommate_rejected:${req.params.id}`
+    });
+
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể từ chối lời mời.', err.status || 500);
+  }
+});
+
+app.patch('/api/roommate/requests/:id/cancel', auth, async (req, res) => {
+  try {
+    const result = await roommateService.cancelRequest(db, {
+      requestId: req.params.id,
+      userId: req.user.id
+    });
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể hủy lời mời.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/connections', auth, async (req, res) => {
+  try {
+    const items = await roommateService.listConnections(db, req.user.id);
+    return res.json({ items });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải danh sách kết nối.', err.status || 500);
+  }
+});
+
+app.delete('/api/roommate/connections/:id', auth, async (req, res) => {
+  try {
+    const result = await roommateService.removeConnection(db, {
+      connectionId: req.params.id,
+      userId: req.user.id
+    });
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể hủy kết nối.', err.status || 500);
+  }
+});
+
+app.post('/api/roommate/groups', auth, async (req, res) => {
+  try {
+    const { group, invited_ids } = await roommateService.createGroup(db, req.user.id, req.body || {});
+    for (const targetId of invited_ids) {
+      await createAndEmitNotification(db, socketCtx.io, {
+        userId: targetId,
+        actorId: req.user.id,
+        type: 'group_invite',
+        title: 'Lời mời tham gia nhóm tìm phòng',
+        content: `Bạn được mời tham gia nhóm "${group.name}".`,
+        referenceId: group.id,
+        referenceType: 'roommate_group',
+        data: { group_id: group.id },
+        dedupeKey: `group_invite:${group.id}:${targetId}`
+      });
+    }
+    return res.status(201).json({ group, invited_ids });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tạo nhóm tìm phòng.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/groups', auth, async (req, res) => {
+  try {
+    const items = await roommateService.listGroups(db, req.user.id);
+    return res.json({ items });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải danh sách nhóm.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/groups/:id', auth, async (req, res) => {
+  try {
+    const result = await roommateService.getGroupDetail(db, req.params.id, req.user.id);
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải thông tin nhóm.', err.status || 500);
+  }
+});
+
+app.patch('/api/roommate/groups/:id', auth, async (req, res) => {
+  try {
+    const group = await roommateService.updateGroup(db, req.params.id, req.user.id, req.body || {});
+    return res.json({ group });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể cập nhật nhóm.', err.status || 500);
+  }
+});
+
+app.post('/api/roommate/groups/:id/invite', auth, async (req, res) => {
+  try {
+    const targetUserId = req.body?.user_id;
+    const result = await roommateService.inviteToGroup(db, {
+      groupId: req.params.id,
+      inviterId: req.user.id,
+      targetUserId
+    });
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: targetUserId,
+      actorId: req.user.id,
+      type: 'group_invite',
+      title: 'Lời mời tham gia nhóm tìm phòng',
+      content: `Bạn được mời tham gia nhóm "${result.group_name}".`,
+      referenceId: req.params.id,
+      referenceType: 'roommate_group',
+      data: { group_id: req.params.id },
+      dedupeKey: `group_invite:${req.params.id}:${targetUserId}`
+    });
+    return res.status(201).json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi lời mời vào nhóm.', err.status || 500);
+  }
+});
+
+app.patch('/api/roommate/groups/:id/members/:userId/accept', auth, async (req, res) => {
+  try {
+    const result = await roommateService.acceptGroupInvite(db, {
+      groupId: req.params.id,
+      userId: req.user.id,
+      targetUserId: req.params.userId
+    });
+    for (const uid of result.notify_user_ids) {
+      await createAndEmitNotification(db, socketCtx.io, {
+        userId: uid,
+        actorId: req.user.id,
+        type: 'group_member_joined',
+        title: 'Thành viên mới tham gia nhóm',
+        content: 'Một thành viên vừa chấp nhận lời mời tham gia nhóm tìm phòng.',
+        referenceId: req.params.id,
+        referenceType: 'roommate_group',
+        data: { group_id: req.params.id },
+        dedupeKey: `group_member_joined:${req.params.id}:${req.user.id}:${uid}`
+      });
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể chấp nhận lời mời nhóm.', err.status || 500);
+  }
+});
+
+app.delete('/api/roommate/groups/:id/members/:userId', auth, async (req, res) => {
+  try {
+    const result = await roommateService.removeGroupMember(db, {
+      groupId: req.params.id,
+      actorId: req.user.id,
+      targetUserId: req.params.userId
+    });
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể xóa thành viên.', err.status || 500);
+  }
+});
+
+app.get('/api/roommate/groups/:id/listings', auth, async (req, res) => {
+  try {
+    const items = await roommateService.getGroupRecommendedListings(db, req.params.id, req.user.id);
+    return res.json({ items });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải phòng gợi ý cho nhóm.', err.status || 500);
+  }
+});
+
+app.post('/api/roommate/groups/:id/favorites', auth, async (req, res) => {
+  try {
+    const result = await roommateService.addGroupFavorite(db, {
+      groupId: req.params.id,
+      userId: req.user.id,
+      listingId: req.body?.listing_id
+    });
+    for (const uid of result.notify_user_ids) {
+      await createAndEmitNotification(db, socketCtx.io, {
+        userId: uid,
+        actorId: req.user.id,
+        type: 'group_listing_shared',
+        title: `Phòng mới trong nhóm ${result.group_name}`,
+        content: `Đã lưu phòng "${result.listing_title}" vào danh sách yêu thích chung.`,
+        referenceId: req.params.id,
+        referenceType: 'roommate_group',
+        data: { group_id: req.params.id, listing_id: req.body?.listing_id },
+        dedupeKey: `group_fav:${req.params.id}:${req.body?.listing_id}:${uid}`
+      });
+    }
+    return res.status(201).json({ ok: true });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể lưu phòng vào nhóm.', err.status || 500);
+  }
+});
+
+app.delete('/api/roommate/groups/:id/favorites/:listingId', auth, async (req, res) => {
+  try {
+    const result = await roommateService.removeGroupFavorite(db, {
+      groupId: req.params.id,
+      userId: req.user.id,
+      listingId: req.params.listingId
+    });
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể bỏ lưu phòng khỏi nhóm.', err.status || 500);
   }
 });
 

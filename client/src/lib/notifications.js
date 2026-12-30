@@ -13,6 +13,13 @@ export function resolveNotificationTarget(notif) {
   if (refType === 'listing' || type.startsWith('listing_')) {
     return notif.reference_id ? `/listings/${notif.reference_id}` : '/landlord/listings';
   }
+  if (refType === 'roommate_group' || type.startsWith('group_')) {
+    return notif.reference_id ? `/roommate-groups/${notif.reference_id}` : '/roommate-groups';
+  }
+  if (refType === 'roommate' || type.startsWith('roommate_')) {
+    if (type === 'roommate_accepted') return '/roommate-finder/connections';
+    return '/roommate-finder/requests';
+  }
   return '/';
 }
 
@@ -24,6 +31,9 @@ export function getNotificationCategoryLabel(refType) {
       return 'Lịch hẹn';
     case 'listing':
       return 'Tin đăng';
+    case 'roommate':
+    case 'roommate_group':
+      return 'Bạn ở cùng';
     default:
       return 'Hệ thống';
   }

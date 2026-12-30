@@ -36,6 +36,14 @@ import LandlordListingsPage from './pages/LandlordListingsPage';
 import ListingDetailPage from './pages/ListingDetailPage';
 import MessagesPage from './pages/MessagesPage';
 import NotificationsPage from './pages/NotificationsPage';
+import RoommateConnectionsPage from './pages/RoommateConnectionsPage';
+import RoommateFinderPage from './pages/RoommateFinderPage';
+import RoommateGroupDetailPage from './pages/RoommateGroupDetailPage';
+import RoommateGroupsPage from './pages/RoommateGroupsPage';
+import RoommateMatchesPage from './pages/RoommateMatchesPage';
+import RoommateProfileDetailPage from './pages/RoommateProfileDetailPage';
+import RoommateProfileFormPage from './pages/RoommateProfileFormPage';
+import RoommateRequestsPage from './pages/RoommateRequestsPage';
 import TenantAppointmentsPage from './pages/TenantAppointmentsPage';
 
 const HOME_DISTRICTS = ['Tất cả khu vực', ...(DISTRICTS_BY_PROVINCE['TP. Hồ Chí Minh'] || [])];
@@ -49,8 +57,20 @@ function parseRoute(pathname) {
   if (clean === '/appointments') return { name: 'appointments' };
   if (clean === '/notifications') return { name: 'notifications' };
   if (clean === '/messages') return { name: 'messages' };
+  if (clean === '/roommate-finder') return { name: 'roommate-finder' };
+  if (clean === '/roommate-finder/create-profile') return { name: 'roommate-create-profile' };
+  if (clean === '/roommate-finder/matches') return { name: 'roommate-matches' };
+  if (clean === '/roommate-finder/requests') return { name: 'roommate-requests' };
+  if (clean === '/roommate-finder/connections') return { name: 'roommate-connections' };
+  if (clean === '/roommate-groups') return { name: 'roommate-groups' };
   if (clean === '/how') return { name: 'how' };
   if (clean === '/safety') return { name: 'safety' };
+
+  const roommateProfileMatch = clean.match(/^\/roommate-finder\/profile\/([^/]+)$/);
+  if (roommateProfileMatch) return { name: 'roommate-profile-detail', id: roommateProfileMatch[1] };
+
+  const roommateGroupMatch = clean.match(/^\/roommate-groups\/([^/]+)$/);
+  if (roommateGroupMatch) return { name: 'roommate-group-detail', id: roommateGroupMatch[1] };
 
   const editMatch = clean.match(/^\/landlord\/listings\/([^/]+)\/edit$/);
   if (editMatch) return { name: 'edit-listing', id: editMatch[1] };
@@ -402,7 +422,12 @@ function App() {
       route.name === 'landlord-appointments' ||
       route.name === 'appointments' ||
       route.name === 'notifications' ||
-      route.name === 'messages'
+      route.name === 'messages' ||
+      route.name === 'roommate-create-profile' ||
+      route.name === 'roommate-requests' ||
+      route.name === 'roommate-connections' ||
+      route.name === 'roommate-groups' ||
+      route.name === 'roommate-group-detail'
     ) {
       navigate('/');
     }
@@ -442,6 +467,15 @@ function App() {
               className={`hover:text-brand-600 ${route.name === 'home' ? 'text-brand-700 font-bold' : ''}`}
             >
               Khám phá
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/roommate-finder')}
+              className={`hover:text-brand-600 ${
+                route.name?.startsWith('roommate-') ? 'text-brand-700 font-bold' : ''
+              }`}
+            >
+              Tìm bạn ở cùng
             </button>
             {user && (
               <>
@@ -561,6 +595,13 @@ function App() {
                 className="rounded-xl px-3 py-2.5 text-left hover:bg-slate-50"
               >
                 Khám phá phòng trọ
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/roommate-finder')}
+                className="rounded-xl px-3 py-2.5 text-left hover:bg-slate-50"
+              >
+                Tìm bạn ở cùng
               </button>
               {user && (
                 <>
@@ -699,6 +740,64 @@ function App() {
             onRequireLogin={() => openLoginModal('/notifications')}
             onNavigate={navigate}
             onNotify={notify}
+          />
+        ) : route.name === 'roommate-finder' ? (
+          <RoommateFinderPage
+            user={user}
+            onNavigate={navigate}
+            onRequireAuth={() => openLoginModal('/roommate-finder')}
+            onNotify={notify}
+          />
+        ) : route.name === 'roommate-create-profile' ? (
+          <RoommateProfileFormPage
+            user={user}
+            onNavigate={navigate}
+            onRequireAuth={() => openLoginModal('/roommate-finder/create-profile')}
+            onNotify={notify}
+          />
+        ) : route.name === 'roommate-profile-detail' ? (
+          <RoommateProfileDetailPage
+            profileId={route.id}
+            user={user}
+            onNavigate={navigate}
+            onRequireAuth={() => openLoginModal(`/roommate-finder/profile/${route.id}`)}
+            onNotify={notify}
+          />
+        ) : route.name === 'roommate-matches' ? (
+          <RoommateMatchesPage
+            user={user}
+            onNavigate={navigate}
+            onRequireAuth={() => openLoginModal('/roommate-finder/matches')}
+            onNotify={notify}
+          />
+        ) : route.name === 'roommate-requests' ? (
+          <RoommateRequestsPage
+            user={user}
+            onNavigate={navigate}
+            onRequireAuth={() => openLoginModal('/roommate-finder/requests')}
+            onNotify={notify}
+          />
+        ) : route.name === 'roommate-connections' ? (
+          <RoommateConnectionsPage
+            user={user}
+            onNavigate={navigate}
+            onRequireAuth={() => openLoginModal('/roommate-finder/connections')}
+            onNotify={notify}
+          />
+        ) : route.name === 'roommate-groups' ? (
+          <RoommateGroupsPage
+            user={user}
+            onNavigate={navigate}
+            onRequireAuth={() => openLoginModal('/roommate-groups')}
+            onNotify={notify}
+          />
+        ) : route.name === 'roommate-group-detail' ? (
+          <RoommateGroupDetailPage
+            groupId={route.id}
+            user={user}
+            onNavigate={navigate}
+            onNotify={notify}
+            onBookViewing={handleBookAppointment}
           />
         ) : route.name === 'detail' ? (
           <ListingDetailPage

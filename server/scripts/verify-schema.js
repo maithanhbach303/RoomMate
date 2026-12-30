@@ -177,6 +177,24 @@ async function run() {
     }
   }
 
+  // 3f. Check roommate matching tables
+  for (const tbl of [
+    'roommate_profiles',
+    'roommate_requests',
+    'roommate_connections',
+    'roommate_groups',
+    'roommate_group_members',
+    'roommate_group_favorites'
+  ]) {
+    const { error } = await db.from(tbl).select('id').limit(1);
+    if (error) {
+      console.error(`❌ Bảng public.${tbl} chưa sẵn sàng:`, error.message);
+      hasError = true;
+    } else {
+      console.log(`✅ Bảng public.${tbl}: sẵn sàng.`);
+    }
+  }
+
   if (hasError) {
     console.log('\n👉 Hãy chạy các file migration trong Supabase Dashboard → SQL Editor:');
     console.log('   - supabase/migrations/20261222_landlord_listings.sql');
@@ -185,6 +203,7 @@ async function run() {
     console.log('   - supabase/migrations/20261231_viewing_appointments.sql');
     console.log('   - supabase/migrations/20261231_notification_center.sql');
     console.log('   - supabase/migrations/20261231_reviews.sql');
+    console.log('   - supabase/migrations/20261231_roommate_matching.sql');
     process.exit(1);
   }
 

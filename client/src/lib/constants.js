@@ -142,10 +142,14 @@ export const LISTING_STATUS_META = {
 export const MAX_IMAGES_PER_LISTING = 10;
 export const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 
+export const PROVINCES = VIETNAM_PROVINCES;
+
 export function money(value) {
   const num = Number(value || 0);
   return `${new Intl.NumberFormat('vi-VN').format(num)}đ`;
 }
+
+export const formatVnd = money;
 
 export function formatDate(value) {
   if (!value) return '—';
