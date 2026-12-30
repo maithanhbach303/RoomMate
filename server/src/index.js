@@ -6,6 +6,8 @@ import morgan from 'morgan';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import db from './db.js';
+import crypto from 'node:crypto';
+import { Resend } from 'resend';
 import { auth } from './middleware.js';
 
 const app=express(), PORT=process.env.PORT||4000;
