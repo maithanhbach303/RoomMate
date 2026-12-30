@@ -35,6 +35,7 @@ import LandlordAppointmentsPage from './pages/LandlordAppointmentsPage';
 import LandlordListingsPage from './pages/LandlordListingsPage';
 import ListingDetailPage from './pages/ListingDetailPage';
 import MessagesPage from './pages/MessagesPage';
+import NotificationsPage from './pages/NotificationsPage';
 import TenantAppointmentsPage from './pages/TenantAppointmentsPage';
 
 const HOME_DISTRICTS = ['Tất cả khu vực', ...(DISTRICTS_BY_PROVINCE['TP. Hồ Chí Minh'] || [])];
@@ -46,6 +47,7 @@ function parseRoute(pathname) {
   if (clean === '/landlord/listings') return { name: 'landlord-listings' };
   if (clean === '/landlord/appointments') return { name: 'landlord-appointments' };
   if (clean === '/appointments') return { name: 'appointments' };
+  if (clean === '/notifications') return { name: 'notifications' };
   if (clean === '/messages') return { name: 'messages' };
   if (clean === '/how') return { name: 'how' };
   if (clean === '/safety') return { name: 'safety' };
@@ -399,6 +401,7 @@ function App() {
       route.name === 'landlord-listings' ||
       route.name === 'landlord-appointments' ||
       route.name === 'appointments' ||
+      route.name === 'notifications' ||
       route.name === 'messages'
     ) {
       navigate('/');
@@ -591,6 +594,13 @@ function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => navigate('/notifications')}
+                    className="rounded-xl px-3 py-2.5 text-left hover:bg-slate-50"
+                  >
+                    Thông báo
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => navigate('/messages')}
                     className="rounded-xl px-3 py-2.5 text-left hover:bg-slate-50"
                   >
@@ -638,7 +648,7 @@ function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 pb-20 sm:px-5">
-        {!authChecked && (route.name === 'create-listing' || route.name === 'edit-listing' || route.name === 'landlord-listings' || route.name === 'landlord-appointments' || route.name === 'appointments' || route.name === 'messages') ? (
+        {!authChecked && (route.name === 'create-listing' || route.name === 'edit-listing' || route.name === 'landlord-listings' || route.name === 'landlord-appointments' || route.name === 'appointments' || route.name === 'notifications' || route.name === 'messages') ? (
           <div className="flex flex-col items-center justify-center py-28 text-slate-500">
             <Loader2 size={28} className="animate-spin text-brand-600" />
           </div>
@@ -679,6 +689,14 @@ function App() {
             user={user}
             socket={socket}
             onRequireLogin={() => openLoginModal('/appointments')}
+            onNavigate={navigate}
+            onNotify={notify}
+          />
+        ) : route.name === 'notifications' ? (
+          <NotificationsPage
+            user={user}
+            socket={socket}
+            onRequireLogin={() => openLoginModal('/notifications')}
             onNavigate={navigate}
             onNotify={notify}
           />

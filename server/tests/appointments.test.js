@@ -39,6 +39,7 @@ function createApptMockDb() {
     const filters = [];
     let orderSpec = null;
     let limitN = null;
+    let rangeSpec = null;
     let action = 'select';
     let payload = null;
     let headOnly = false;
@@ -92,7 +93,8 @@ function createApptMockDb() {
         });
       }
       const total = out.length;
-      if (limitN !== null) out = out.slice(0, limitN);
+      if (rangeSpec) out = out.slice(rangeSpec.from, rangeSpec.to + 1);
+      else if (limitN !== null) out = out.slice(0, limitN);
       return { data: headOnly ? null : out, count: total, error: null };
     };
 
@@ -138,6 +140,10 @@ function createApptMockDb() {
       },
       limit: n => {
         limitN = n;
+        return q;
+      },
+      range: (from, to) => {
+        rangeSpec = { from, to };
         return q;
       },
       async maybeSingle() {
@@ -298,9 +304,11 @@ test('notifications: persists to database and emits realtime Socket.IO event', a
 
   assert.ok(notif.id);
   assert.equal(db.notifications.length, 1);
-  assert.equal(emitted.length, 1);
+  assert.equal(emitted.length, 2);
   assert.equal(emitted[0].room, `user:${LANDLORD}`);
   assert.equal(emitted[0].event, 'notification:new');
+  assert.equal(emitted[1].event, 'notification:unread_count');
+  assert.equal(emitted[1].payload.unread_count, 1);
 
   const list = await listNotifications(db, LANDLORD);
   assert.equal(list.unread_count, 1);

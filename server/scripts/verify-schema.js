@@ -157,13 +157,13 @@ async function run() {
 
   const { error: notifErr } = await db
     .from('notifications')
-    .select('id,user_id,type,title,is_read')
+    .select('id,user_id,type,title,content,reference_id,reference_type,is_read,dedupe_key')
     .limit(1);
   if (notifErr) {
-    console.error('❌ Bảng public.notifications chưa sẵn sàng:', notifErr.message);
+    console.error('❌ Bảng public.notifications chưa đủ cột:', notifErr.message);
     hasError = true;
   } else {
-    console.log('✅ Bảng public.notifications: sẵn sàng.');
+    console.log('✅ Bảng public.notifications: đầy đủ cột Notification Center.');
   }
 
   if (hasError) {
@@ -172,6 +172,7 @@ async function run() {
     console.log('   - supabase/migrations/20261227_realtime_chat.sql');
     console.log('   - supabase/migrations/20261229_email_verification.sql');
     console.log('   - supabase/migrations/20261231_viewing_appointments.sql');
+    console.log('   - supabase/migrations/20261231_notification_center.sql');
     process.exit(1);
   }
 

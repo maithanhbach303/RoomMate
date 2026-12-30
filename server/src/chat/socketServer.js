@@ -8,6 +8,7 @@ import {
   persistMessage
 } from './chatService.js';
 import { createPresenceTracker, createRateLimiter } from './presence.js';
+import { createAndEmitNotification } from '../notifications/notificationService.js';
 
 export function attachSocketServer(httpServer, { db, jwtSecret, clientOrigins = [] }) {
   const io = new Server(httpServer, {
@@ -218,6 +219,19 @@ export function attachSocketServer(httpServer, { db, jwtSecret, clientOrigins = 
             user_id: userId,
             is_typing: false
           });
+
+          // Persist & emit notification for recipient (deduplicated by message ID)
+          createAndEmitNotification(db, io, {
+            userId: receiverId,
+            actorId: userId,
+            type: 'message_new',
+            title: 'Tin nhắn mới',
+            content: message.body.slice(0, 120),
+            referenceId: conversation.id,
+            referenceType: 'conversation',
+            data: { sender_id: userId, conversation_id: conversation.id, message_id: message.id },
+            dedupeKey: `msg:${message.id}`
+          }).catch(() => {});
         }
 
         ack?.({ ok: true, message, conversation_id: conversation.id, duplicate });
