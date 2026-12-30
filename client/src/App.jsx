@@ -14,19 +14,76 @@ const peerKeyCache=new Map();
 // Dùng trực tiếp bộ dữ liệu vn.json đã cung cấp; không gọi API ngoài.
 const adminProvinces=adminData.data.province;
 const adminWards=adminData.data.ward;
+// Sắp xếp tỉnh/thành phố theo bảng chữ cái tiếng Việt
+const sortedProvinces = [...adminProvinces].sort((a, b) =>
+  (a.name_local || '').localeCompare(
+    b.name_local || '',
+    'vi',
+    { sensitivity: 'base' }
+  )
+);
+
 const demo=[
 {id:1,title:'Tìm một bạn nữ ở ghép, phòng thoáng mát',description:'Phòng sạch sẽ, có máy lạnh, máy giặt dùng chung. Mình đi làm giờ hành chính, ưu tiên bạn gọn gàng và tôn trọng không gian chung.',city:'TP. Hồ Chí Minh',district:'Bình Thạnh',price:2200000,gender_preference:'Nữ',move_in:'Có thể vào ngay',room_type:'Phòng riêng trong căn hộ',owner_name:'Minh Anh',user_id:1},
 {id:2,title:'Cần tìm bạn nam ở chung gần đại học',description:'Nhà có bếp, chỗ để xe và wifi. Chi phí điện nước chia theo thực tế. Phù hợp sinh viên hoặc người đi làm.',city:'TP. Hồ Chí Minh',district:'Gò Vấp',price:1600000,gender_preference:'Nam',move_in:'01/01/2027',room_type:'Ở ghép',owner_name:'Quốc Bảo',user_id:2},
 {id:3,title:'Tìm bạn ở ghép căn hộ 2 phòng ngủ',description:'Căn hộ an ninh, có thang máy và ban công. Mong muốn tìm bạn lịch sự, không hút thuốc trong nhà.',city:'TP. Hồ Chí Minh',district:'Thủ Đức',price:3000000,gender_preference:'Không yêu cầu',move_in:'Tháng 1/2027',room_type:'Căn hộ',owner_name:'Thảo Vy',user_id:3}
 ];
 function App(){
- const [items,setItems]=useState(demo),[query,setQuery]=useState(''),[district,setDistrict]=useState('Tất cả khu vực'),[gender,setGender]=useState('Tất cả'),[budget,setBudget]=useState('all'),[page,setPage]=useState('home');
- const [settingsTab,setSettingsTab]=useState('account');
+const [items,setItems]=useState(demo);
+const [query,setQuery]=useState('');
+
+ const [selectedProvinceName,setSelectedProvinceName]=useState('');
+ const [selectedWardName,setSelectedWardName]=useState('');
+
+ const [provinceSearch,setProvinceSearch]=useState('');
+ const [provinceDropdown,setProvinceDropdown]=useState(false);
+
+ const [gender,setGender]=useState('Tất cả');
+ const [budget,setBudget]=useState('all');
+ const [page,setPage]=useState('home'); const [settingsTab,setSettingsTab]=useState('account');
  const [settingsPrefs,setSettingsPrefs]=useState(()=>{try{return JSON.parse(localStorage.getItem('rm_settings_prefs')||'{"messageNotifications":true,"marketingNotifications":false,"profileVisibility":true}') }catch{return {messageNotifications:true,marketingNotifications:false,profileVisibility:true}}});
  const [user,setUser]=useState(null),[modal,setModal]=useState(''),[selected,setSelected]=useState(null),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
  const [authForm,setAuthForm]=useState({name:'',email:'',password:''}),[listing,setListing]=useState({title:'',description:'',city:'Hồ Chí Minh',district:'',price:'',gender_preference:'Không yêu cầu',move_in:'',room_type:'Ở ghép'});
- const selectedProvince=adminProvinces.find(p=>p.name_local===listing.city);
- const availableWards=adminWards.filter(w=>String(w.parent_id)===String(selectedProvince?.id));
+const selectedProvince = adminProvinces.find(
+  p => p.name_local === listing.city
+);
+
+// Lấy và sắp xếp phường/xã theo tỉnh đã chọn
+const availableWards = adminWards
+  .filter(w => String(w.parent_id) === String(selectedProvince?.id))
+  .sort((a, b) =>
+    (a.name_local || '').localeCompare(
+      b.name_local || '',
+      'vi',
+      { sensitivity: 'base' }
+    )
+  );
+  // Tỉnh/thành được chọn trong bộ lọc trang chủ
+const selectedSearchProvince = adminProvinces.find(
+  p => p.name_local === selectedProvinceName
+);
+
+// Chỉ lấy xã/phường thuộc tỉnh/thành đang chọn
+const searchWards = selectedSearchProvince
+  ? adminWards
+      .filter(
+        w => String(w.parent_id) === String(selectedSearchProvince.id)
+      )
+      .sort((a, b) =>
+        (a.name_local || '').localeCompare(
+          b.name_local || '',
+          'vi',
+          { sensitivity: 'base' }
+        )
+      )
+  : [];
+
+// Tìm tỉnh/thành theo từ khóa người dùng nhập
+const filteredProvinces = sortedProvinces.filter(p =>
+  (p.name_local || '')
+    .toLowerCase()
+    .includes(provinceSearch.trim().toLowerCase())
+);
  const [profile,setProfile]=useState({name:'',phone:'',gender:'',occupation:'',bio:'',habits:''}),[messages,setMessages]=useState([]),[messageText,setMessageText]=useState(''),[conversations,setConversations]=useState([]),[inboxBusy,setInboxBusy]=useState(false),[unreadCount,setUnreadCount]=useState(0);
  const [cryptoIdentity,setCryptoIdentity]=useState(null),[cryptoRecord,setCryptoRecord]=useState(null),[recoveryKeyDisplay,setRecoveryKeyDisplay]=useState(''),[recoveryInput,setRecoveryInput]=useState(''),[cryptoBusy,setCryptoBusy]=useState(false),[recoveryKeyConfirmed,setRecoveryKeyConfirmed]=useState(false);
  useEffect(()=>{load();if(token())call('/auth/me').then(d=>{setUser(d.user);call('/unread-count').then(x=>setUnreadCount(x.count||0)).catch(()=>{});bootstrapCrypto(d.user).catch(e=>flash(e.message));}).catch(()=>localStorage.removeItem('rm_token'))},[]);
@@ -148,7 +205,54 @@ function App(){
   }catch(e){setMessages([]);flash(e.message)}
  }
 
- const filtered=useMemo(()=>items.filter(x=>(`${x.title} ${x.description} ${x.district} ${x.city}`).toLowerCase().includes(query.toLowerCase())&&(district==='Tất cả khu vực'||x.district===district)&&(gender==='Tất cả'||x.gender_preference===gender||x.gender_preference==='Không yêu cầu')&&(budget==='all'||(budget==='under2'?x.price<2000000:budget==='2to3'?x.price>=2000000&&x.price<=3000000:x.price>3000000))),[items,query,district,gender,budget]);
+ const filtered = useMemo(() => {
+  return items.filter(x => {
+    const keywordMatch =
+      `${x.title || ''} ${x.description || ''} ${x.district || ''} ${x.city || ''}`
+        .toLowerCase()
+        .includes(query.trim().toLowerCase());
+
+    // Lọc theo tỉnh/thành
+    const provinceMatch =
+      !selectedProvinceName ||
+      x.city === selectedProvinceName;
+
+    // Lọc theo xã/phường
+    const wardMatch =
+      !selectedWardName ||
+      x.district === selectedWardName;
+
+    // Lọc giới tính
+    const genderMatch =
+      gender === 'Tất cả' ||
+      x.gender_preference === gender ||
+      x.gender_preference === 'Không yêu cầu';
+
+    // Lọc ngân sách
+    const budgetMatch =
+      budget === 'all' ||
+      (budget === 'under2' && x.price < 2000000) ||
+      (budget === '2to3' &&
+        x.price >= 2000000 &&
+        x.price <= 3000000) ||
+      (budget === 'over3' && x.price > 3000000);
+
+    return (
+      keywordMatch &&
+      provinceMatch &&
+      wardMatch &&
+      genderMatch &&
+      budgetMatch
+    );
+  });
+}, [
+  items,
+  query,
+  selectedProvinceName,
+  selectedWardName,
+  gender,
+  budget
+]);
  function flash(s){setNotice(s);setTimeout(()=>setNotice(''),3200)}
  function downloadRecoveryKey(){
     if(!recoveryKeyDisplay){
@@ -206,7 +310,6 @@ function App(){
    flash(e.message||'Không thể gửi tin nhắn.');
   }
  }
- const districts=['Tất cả khu vực',...Array.from(new Set(adminWards.map(w=>w.name_local))).sort((a,b)=>a.localeCompare(b,'vi'))];
  return <div className="min-h-screen bg-[#f7f8f6] text-slate-800">
  <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/90 backdrop-blur"><div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4">
  <button onClick={()=>setPage('home')} className="flex items-center gap-2"><span className="grid h-9 w-9 place-items-center rounded-xl bg-brand-600 text-white"><Home size={19}/></span><span className="text-xl font-extrabold tracking-tight">room<span className="text-brand-600">mate.</span></span></button>
@@ -216,7 +319,206 @@ function App(){
  <main className="mx-auto max-w-7xl px-5 pb-20">
  {page==='home'?<>
  <section className="relative mt-7 overflow-hidden rounded-[30px] bg-[#102d22] px-7 py-12 text-white md:px-14 md:py-16"><div className="absolute -right-20 -top-32 h-96 w-96 rounded-full bg-brand-500/20 blur-3xl"/><div className="relative max-w-2xl"><div className="mb-5 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-emerald-100"><span className="h-2 w-2 rounded-full bg-emerald-400"/> Kết nối đúng người, tìm đúng nhà</div><h1 className="text-4xl font-black leading-[1.12] tracking-tight md:text-6xl">Ở cùng người hợp,<br/><span className="text-emerald-300">nhà thành tổ ấm.</span></h1><p className="mt-5 max-w-lg text-base leading-7 text-slate-300">Tìm bạn ở ghép phù hợp với ngân sách, khu vực và lối sống của bạn. Bắt đầu một trải nghiệm sống chung dễ chịu hơn.</p><div className="mt-8 flex flex-wrap gap-3"><a href="#listings" className="inline-flex items-center gap-2 rounded-xl bg-brand-500 px-5 py-3 font-bold text-white hover:bg-brand-600">Khám phá tin đăng <ArrowRight size={17}/></a><button onClick={()=>user?setModal('listing'):setModal('register')} className="rounded-xl border border-white/20 px-5 py-3 font-bold text-white hover:bg-white/10">Tôi muốn tìm bạn</button></div></div><div className="absolute bottom-0 right-8 hidden h-[90%] w-[37%] items-end justify-center md:flex"><div className="relative h-[82%] w-full max-w-sm rounded-t-[45%] border border-white/10 bg-gradient-to-br from-emerald-300/20 to-white/5 p-4"><div className="absolute inset-x-8 bottom-0 h-4/5 rounded-t-[48%] bg-gradient-to-b from-emerald-200/30 to-transparent"/><div className="absolute bottom-9 left-1/2 -translate-x-1/2 rounded-2xl border border-white/20 bg-white/10 p-4 text-center backdrop-blur"><div className="mx-auto mb-2 grid h-12 w-12 place-items-center rounded-full bg-emerald-200 text-brand-700"><Heart fill="currentColor"/></div><p className="text-sm font-bold">Tìm thấy người phù hợp</p><p className="mt-1 text-xs text-emerald-100">Cùng khu vực · Cùng ngân sách</p></div></div></div></section>
- <section className="-mt-7 relative z-10 mx-auto max-w-5xl rounded-2xl border border-slate-200 bg-white p-3 shadow-xl shadow-slate-900/5 md:p-4"><div className="grid gap-3 md:grid-cols-[1.5fr_1fr_1fr_auto]"><label className="flex items-center gap-3 rounded-xl bg-slate-50 px-4 py-3"><Search className="shrink-0 text-brand-600" size={19}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Tìm theo từ khóa, khu vực..." className="w-full bg-transparent text-sm outline-none placeholder:text-slate-400"/></label><label className="flex items-center gap-2 rounded-xl bg-slate-50 px-3 py-3"><MapPin size={18} className="text-brand-600"/><select value={district} onChange={e=>setDistrict(e.target.value)} className="w-full bg-transparent text-sm outline-none">{districts.map(x=><option key={x}>{x}</option>)}</select></label><label className="flex items-center gap-2 rounded-xl bg-slate-50 px-3 py-3"><SlidersHorizontal size={17} className="text-brand-600"/><select value={budget} onChange={e=>setBudget(e.target.value)} className="w-full bg-transparent text-sm outline-none"><option value="all">Mọi mức giá</option><option value="under2">Dưới 2 triệu</option><option value="2to3">2–3 triệu</option><option value="over3">Trên 3 triệu</option></select></label><button onClick={()=>document.getElementById('listings').scrollIntoView({behavior:'smooth'})} className="rounded-xl bg-brand-600 px-6 py-3 text-sm font-bold text-white hover:bg-brand-700">Tìm kiếm</button></div></section>
+
+<section className="-mt-7 relative z-10 mx-auto max-w-5xl rounded-2xl border border-slate-200 bg-white p-3 shadow-xl shadow-slate-900/5 md:p-4">
+
+  <div className="grid gap-3 md:grid-cols-[1.2fr_1fr_1fr_auto]">
+
+    {/* Tìm kiếm từ khóa */}
+    <label className="flex items-center gap-3 rounded-xl bg-slate-50 px-4 py-3">
+      <Search className="shrink-0 text-brand-600" size={19}/>
+      <input
+        value={query}
+        onChange={e => setQuery(e.target.value)}
+        placeholder="Tìm theo từ khóa..."
+        className="w-full bg-transparent text-sm outline-none placeholder:text-slate-400"
+      />
+    </label>
+
+    {/* Tìm kiếm tỉnh/thành */}
+    <div className="relative">
+      <label className="flex items-center gap-2 rounded-xl bg-slate-50 px-3 py-3">
+        <MapPin size={18} className="shrink-0 text-brand-600"/>
+
+        <input
+          value={provinceSearch}
+          onFocus={() => setProvinceDropdown(true)}
+          onChange={e => {
+            setProvinceSearch(e.target.value);
+            setSelectedProvinceName('');
+            setSelectedWardName('');
+            setProvinceDropdown(true);
+          }}
+          placeholder="Tìm tỉnh/thành..."
+          className="w-full min-w-0 bg-transparent text-sm outline-none placeholder:text-slate-400"
+        />
+
+        {provinceSearch && (
+          <button
+            type="button"
+            onClick={() => {
+              setProvinceSearch('');
+              setSelectedProvinceName('');
+              setSelectedWardName('');
+              setProvinceDropdown(false);
+            }}
+            className="text-slate-400 hover:text-slate-700"
+            aria-label="Xóa tỉnh đã tìm"
+          >
+            <X size={16}/>
+          </button>
+        )}
+
+        <ChevronDown size={16} className="shrink-0 text-slate-400"/>
+      </label>
+
+      {provinceDropdown && (
+        <>
+          <button
+            type="button"
+            aria-label="Đóng danh sách tỉnh"
+            className="fixed inset-0 z-10 cursor-default"
+            onClick={() => setProvinceDropdown(false)}
+          />
+
+          <div className="absolute left-0 right-0 top-full z-20 mt-2 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white p-2 shadow-xl">
+
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedProvinceName('');
+                setSelectedWardName('');
+                setProvinceSearch('');
+                setProvinceDropdown(false);
+              }}
+              className="w-full rounded-lg px-3 py-2.5 text-left text-sm text-slate-600 hover:bg-slate-50"
+            >
+              Tất cả tỉnh/thành
+            </button>
+
+            {filteredProvinces.length > 0 ? (
+              filteredProvinces.map(p => (
+                <button
+                  type="button"
+                  key={p.id}
+                  onClick={() => {
+                    setSelectedProvinceName(p.name_local);
+                    setProvinceSearch(p.name_local);
+                    setSelectedWardName('');
+                    setProvinceDropdown(false);
+                  }}
+                  className={`w-full rounded-lg px-3 py-2.5 text-left text-sm hover:bg-emerald-50 ${
+                    selectedProvinceName === p.name_local
+                      ? 'bg-emerald-50 font-bold text-brand-700'
+                      : 'text-slate-700'
+                  }`}
+                >
+                  <span className="flex items-center justify-between">
+                    {p.name_local}
+                    {selectedProvinceName === p.name_local && (
+                      <CheckCircle2 size={16} className="text-brand-600"/>
+                    )}
+                  </span>
+                </button>
+              ))
+            ) : (
+              <p className="px-3 py-4 text-center text-sm text-slate-400">
+                Không tìm thấy tỉnh/thành phù hợp.
+              </p>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+
+    {/* Chọn xã/phường theo tỉnh */}
+    <label className="flex items-center gap-2 rounded-xl bg-slate-50 px-3 py-3">
+      <MapPin size={17} className="shrink-0 text-brand-600"/>
+
+      <select
+        value={selectedWardName}
+        onChange={e => setSelectedWardName(e.target.value)}
+        disabled={!selectedProvinceName || searchWards.length === 0}
+        className="w-full min-w-0 bg-transparent text-sm outline-none disabled:cursor-not-allowed disabled:text-slate-400"
+      >
+        <option value="">
+          {selectedProvinceName
+            ? 'Tất cả xã/phường'
+            : 'Chọn tỉnh trước'}
+        </option>
+
+        {searchWards.map(w => (
+          <option key={w.id} value={w.name_local}>
+            {w.name_local}
+          </option>
+        ))}
+      </select>
+    </label>
+
+    {/* Ngân sách */}
+    <label className="flex items-center gap-2 rounded-xl bg-slate-50 px-3 py-3">
+      <SlidersHorizontal size={17} className="shrink-0 text-brand-600"/>
+
+      <select
+        value={budget}
+        onChange={e => setBudget(e.target.value)}
+        className="w-full bg-transparent text-sm outline-none"
+      >
+        <option value="all">Mọi mức giá</option>
+        <option value="under2">Dưới 2 triệu</option>
+        <option value="2to3">2–3 triệu</option>
+        <option value="over3">Trên 3 triệu</option>
+      </select>
+    </label>
+
+    {/* Nút tìm kiếm */}
+    <button
+      type="button"
+      onClick={() => {
+        setProvinceDropdown(false);
+        document.getElementById('listings')?.scrollIntoView({
+          behavior: 'smooth'
+        });
+      }}
+      className="rounded-xl bg-brand-600 px-6 py-3 text-sm font-bold text-white hover:bg-brand-700"
+    >
+      Tìm kiếm
+    </button>
+
+  </div>
+
+  {/* Hiển thị bộ lọc đang áp dụng */}
+  {(selectedProvinceName || selectedWardName) && (
+    <div className="mt-3 flex flex-wrap items-center gap-2 px-1 text-xs">
+      <span className="text-slate-500">Đang lọc:</span>
+
+      {selectedProvinceName && (
+        <span className="rounded-full bg-emerald-50 px-3 py-1.5 font-semibold text-brand-700">
+          {selectedProvinceName}
+        </span>
+      )}
+
+      {selectedWardName && (
+        <span className="rounded-full bg-emerald-50 px-3 py-1.5 font-semibold text-brand-700">
+          {selectedWardName}
+        </span>
+      )}
+
+      <button
+        type="button"
+        onClick={() => {
+          setSelectedProvinceName('');
+          setSelectedWardName('');
+          setProvinceSearch('');
+        }}
+        className="font-semibold text-rose-600 hover:underline"
+      >
+        Xóa bộ lọc địa chỉ
+      </button>
+    </div>
+  )}
+
+</section>
  <section id="listings" className="pt-16"><div className="flex flex-wrap items-end justify-between gap-4"><div><p className="text-sm font-bold uppercase tracking-[.16em] text-brand-600">Cơ hội kết nối</p><h2 className="mt-2 text-3xl font-extrabold tracking-tight">Tin tìm bạn ở ghép</h2><p className="mt-2 text-sm text-slate-500">Khám phá những người đang tìm bạn đồng hành.</p></div><select value={gender} onChange={e=>setGender(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold outline-none focus:border-brand-500"><option>Tất cả</option><option>Nam</option><option>Nữ</option></select></div>
  <div className="mt-7 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">{filtered.map((item,i)=><article key={item.id} className="group overflow-hidden rounded-2xl border border-slate-200 bg-white transition hover:-translate-y-1 hover:shadow-xl hover:shadow-slate-900/5"><div className={`relative h-48 overflow-hidden ${['bg-[#dcece4]','bg-[#e7e7df]','bg-[#e2e8f0]'][i%3]}`}><div className="absolute inset-0 grid place-items-center"><div className="flex h-28 w-40 items-center justify-center rounded-2xl border border-white/70 bg-white/30 shadow-inner"><Home size={48} strokeWidth={1} className="text-brand-700/50"/></div></div><span className="absolute left-4 top-4 rounded-full bg-white/90 px-3 py-1.5 text-xs font-bold text-slate-700">{item.gender_preference==='Không yêu cầu'?'Không giới hạn':`Ưu tiên ${item.gender_preference.toLowerCase()}`}</span><button onClick={()=>flash(user?'Đã lưu tin vào danh sách yêu thích (bản MVP).':'Đăng nhập để lưu tin yêu thích.')} className="absolute right-4 top-4 grid h-9 w-9 place-items-center rounded-full bg-white/90 text-slate-500 hover:text-rose-500"><Heart size={17}/></button></div><div className="p-5"><div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500"><MapPin size={14} className="text-brand-600"/>{item.district}, {item.city}</div><h3 className="mt-3 min-h-[52px] text-lg font-extrabold leading-6 group-hover:text-brand-700">{item.title}</h3><div className="mt-3 flex items-center justify-between"><p className="text-xl font-black text-brand-700">{money(item.price)}<span className="text-xs font-medium text-slate-400">/tháng</span></p><span className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-600">{item.room_type}</span></div><div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-4"><div className="flex items-center gap-2"><div className="grid h-8 w-8 place-items-center rounded-full bg-emerald-50 text-xs font-bold text-brand-700">{(item.owner_name||'R').slice(0,1)}</div><span className="text-sm font-semibold text-slate-600">{item.owner_name||'Thành viên RoomMate'}</span></div><button onClick={()=>{setSelected(item);setModal('detail')}} className="flex items-center gap-1 text-sm font-bold text-brand-700">Chi tiết <ArrowRight size={15}/></button></div></div></article>)}</div>{filtered.length===0&&<div className="rounded-2xl border border-dashed border-slate-300 py-16 text-center"><Search className="mx-auto text-slate-300" size={32}/><p className="mt-3 font-bold">Chưa tìm thấy tin phù hợp</p><p className="mt-1 text-sm text-slate-500">Thử thay đổi từ khóa hoặc bộ lọc nhé.</p></div>}</section>
  <section className="mt-20 grid gap-5 rounded-3xl bg-[#eaf5ee] p-8 md:grid-cols-3 md:p-10"><div><div className="grid h-11 w-11 place-items-center rounded-xl bg-white text-brand-700"><Search/></div><h3 className="mt-4 text-lg font-extrabold">Tìm đúng nhu cầu</h3><p className="mt-2 text-sm leading-6 text-slate-600">Lọc theo khu vực, chi phí và mong muốn ở ghép.</p></div><div><div className="grid h-11 w-11 place-items-center rounded-xl bg-white text-brand-700"><UserRound/></div><h3 className="mt-4 text-lg font-extrabold">Hiểu nhau trước khi ở</h3><p className="mt-2 text-sm leading-6 text-slate-600">Tìm hiểu hồ sơ, thói quen và lối sống của người đăng.</p></div><div><div className="grid h-11 w-11 place-items-center rounded-xl bg-white text-brand-700"><ShieldCheck/></div><h3 className="mt-4 text-lg font-extrabold">Kết nối an tâm</h3><p className="mt-2 text-sm leading-6 text-slate-600">Chủ động trao đổi và xác minh thông tin trước khi gặp.</p></div></section>
@@ -313,7 +615,11 @@ function App(){
  {modal==='e2ee_setup'&&<div className="space-y-4"><div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900"><strong>Hãy lưu Recovery Key ngay bây giờ.</strong> Đây là mã duy nhất giúp khôi phục khóa riêng để đọc tin nhắn E2EE trên thiết bị khác. RoomMate không lưu Recovery Key dạng có thể đọc được và không thể tạo lại nếu bạn làm mất mã.</div><div className="break-all rounded-xl border border-slate-200 bg-slate-50 p-4 font-mono text-sm font-bold tracking-wide select-all">{recoveryKeyDisplay}</div><div className="grid gap-2 sm:grid-cols-2"><button type="button" onClick={async()=>{try{await navigator.clipboard.writeText(recoveryKeyDisplay);flash('Đã sao chép Recovery Key.')}catch{flash('Không thể tự sao chép. Hãy chọn và sao chép mã thủ công.')}}} className="rounded-xl border border-slate-300 py-3 font-bold">Sao chép Recovery Key</button><button type="button" onClick={downloadRecoveryKey} className="rounded-xl border border-slate-300 py-3 font-bold">Tải Recovery Key (.txt)</button></div><label className="flex items-start gap-3 rounded-xl bg-slate-50 p-3 text-sm leading-6 text-slate-700"><input type="checkbox" checked={recoveryKeyConfirmed} onChange={e=>setRecoveryKeyConfirmed(e.target.checked)} className="mt-1 h-4 w-4 accent-emerald-700"/><span>Tôi đã sao chép hoặc tải xuống Recovery Key và hiểu rằng nếu mất mã, tôi có thể mất quyền truy cập dữ liệu đã mã hóa.</span></label><button type="button" disabled={!recoveryKeyConfirmed} onClick={()=>{setRecoveryKeyDisplay('');setRecoveryKeyConfirmed(false);setModal('');flash('Thiết lập E2EE hoàn tất. Hãy giữ Recovery Key ở nơi an toàn.')}} className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white disabled:cursor-not-allowed disabled:opacity-40">Xác nhận và hoàn tất</button></div>}
  {modal==='e2ee_unlock'&&<form onSubmit={unlockCrypto} className="space-y-4"><p className="text-sm leading-6 text-slate-600">Nhập Recovery Key đã lưu khi thiết lập RoomMate lần đầu để giải mã khóa riêng trên thiết bị này.</p><Field label="Recovery Key"><textarea required rows="3" value={recoveryInput} onChange={e=>setRecoveryInput(e.target.value)} className="input font-mono" placeholder="Dán Recovery Key tại đây"/></Field><button disabled={cryptoBusy} className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white disabled:opacity-50">{cryptoBusy?'Đang mở khóa...':'Mở khóa an toàn'}</button></form>}
  {['login','register'].includes(modal)&&<form onSubmit={submitAuth} className="space-y-4">{modal==='register'&&<Field label="Họ và tên"><input required value={authForm.name} onChange={e=>setAuthForm({...authForm,name:e.target.value})} placeholder="Tên hiển thị" className="input"/></Field>}<Field label="Email"><input required type="email" value={authForm.email} onChange={e=>setAuthForm({...authForm,email:e.target.value})} placeholder="you@example.com" className="input"/></Field><Field label="Mật khẩu"><input required minLength="8" type="password" value={authForm.password} onChange={e=>setAuthForm({...authForm,password:e.target.value})} placeholder="Ít nhất 8 ký tự" className="input"/></Field><button disabled={busy} className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white disabled:opacity-50">{busy?'Đang xử lý...':modal==='login'?'Đăng nhập':'Tạo tài khoản'}</button><p className="text-center text-sm text-slate-500">{modal==='login'?'Chưa có tài khoản?':'Đã có tài khoản?'} <button type="button" onClick={()=>setModal(modal==='login'?'register':'login')} className="font-bold text-brand-700">{modal==='login'?'Đăng ký':'Đăng nhập'}</button></p></form>}
- {modal==='listing'&&<form onSubmit={submitListing} className="grid gap-4 sm:grid-cols-2"><Field label="Tiêu đề tin" wide><input required value={listing.title} onChange={e=>setListing({...listing,title:e.target.value})} className="input" placeholder="Ví dụ: Tìm bạn nữ ở ghép"/></Field><Field label="Tỉnh / thành phố"><select required value={listing.city} onChange={e=>setListing({...listing,city:e.target.value,district:''})} className="input"><option value="">Chọn tỉnh / thành phố</option>{adminProvinces.map(p=><option key={p.id} value={p.name_local}>{p.name_local}</option>)}</select></Field><Field label="Xã / phường"><select required value={listing.district} onChange={e=>setListing({...listing,district:e.target.value})} className="input" disabled={!selectedProvince||availableWards.length===0}><option value="">Chọn xã / phường</option>{availableWards.map(w=><option key={w.id} value={w.name_local}>{w.name_local}</option>)}</select></Field><Field label="Chi phí mỗi tháng (VNĐ)"><input required type="number" min="1" value={listing.price} onChange={e=>setListing({...listing,price:e.target.value})} className="input" placeholder="2000000"/></Field><Field label="Giới tính mong muốn"><select value={listing.gender_preference} onChange={e=>setListing({...listing,gender_preference:e.target.value})} className="input"><option>Không yêu cầu</option><option>Nam</option><option>Nữ</option></select></Field><Field label="Loại hình"><select value={listing.room_type} onChange={e=>setListing({...listing,room_type:e.target.value})} className="input"><option>Ở ghép</option><option>Phòng riêng trong căn hộ</option><option>Căn hộ</option><option>Nhà nguyên căn</option></select></Field><Field label="Thời gian vào ở"><input value={listing.move_in} onChange={e=>setListing({...listing,move_in:e.target.value})} className="input" placeholder="Có thể vào ngay"/></Field><Field label="Mô tả chi tiết" wide><textarea required rows="4" value={listing.description} onChange={e=>setListing({...listing,description:e.target.value})} className="input" placeholder="Mô tả phòng, tiện ích và người bạn mong muốn..."/></Field><button disabled={busy} className="sm:col-span-2 rounded-xl bg-brand-600 py-3 font-bold text-white">{busy?'Đang đăng...':'Đăng tin tìm bạn'}</button></form>}
+{sortedProvinces.map(p => (
+  <option key={p.id} value={p.name_local}>
+    {p.name_local}
+  </option>
+))}
  {modal==='profile'&&<form onSubmit={saveProfile} className="space-y-4">{[['name','Họ và tên'],['phone','Số điện thoại'],['occupation','Nghề nghiệp'],['gender','Giới tính'],['habits','Thói quen sinh hoạt']].map(([k,l])=><Field key={k} label={l}><input value={profile[k]||''} onChange={e=>setProfile({...profile,[k]:e.target.value})} className="input"/></Field>)}<Field label="Giới thiệu bản thân"><textarea rows="3" value={profile.bio||''} onChange={e=>setProfile({...profile,bio:e.target.value})} className="input"/></Field><button className="w-full rounded-xl bg-brand-600 py-3 font-bold text-white">Lưu hồ sơ</button></form>}
  {modal==='detail'&&selected&&<div><div className="flex items-center gap-2 text-sm text-slate-500"><MapPin size={16}/>{selected.district}, {selected.city}</div><p className="mt-4 text-2xl font-black text-brand-700">{money(selected.price)}<span className="text-sm font-medium text-slate-400">/tháng</span></p><p className="mt-4 leading-7 text-slate-600">{selected.description}</p><div className="mt-5 grid grid-cols-2 gap-3">{[['Giới tính',selected.gender_preference],['Loại hình',selected.room_type],['Thời gian vào ở',selected.move_in||'Thỏa thuận'],['Người đăng',selected.owner_name]].map(([a,b])=><div className="rounded-xl bg-slate-50 p-3" key={a}><p className="text-xs text-slate-400">{a}</p><p className="mt-1 text-sm font-bold">{b}</p></div>)}</div><button onClick={()=>openChat(selected)} className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 py-3 font-bold text-white"><MessageCircle size={18}/> Nhắn tin cho người đăng</button></div>}
  {modal==='chat'&&selected&&<div><p className="mb-4 text-sm text-slate-500">Trao đổi với {selected.owner_name}. Tin nhắn mới được mã hóa đầu cuối. Không gửi mã OTP hoặc thông tin tài chính nhạy cảm.</p><div className="mb-4 flex max-h-72 min-h-32 flex-col gap-2 overflow-y-auto rounded-xl bg-slate-50 p-3">{messages.map((m,i)=><div key={m.id||i} className={`max-w-[85%] rounded-xl px-3 py-2 text-sm ${m.sender_id===user.id?'ml-auto bg-brand-600 text-white':'bg-white text-slate-700'}`}>{m.display_body||(m.is_e2ee?'🔒 Không thể giải mã tin nhắn':m.body)}</div>)}{!messages.length&&<p className="m-auto text-sm text-slate-400">Hãy gửi lời chào để bắt đầu cuộc trò chuyện.</p>}</div><form onSubmit={sendMessage} className="flex gap-2"><input value={messageText} onChange={e=>setMessageText(e.target.value)} className="input" placeholder="Nhập tin nhắn..."/><button className="rounded-xl bg-brand-600 px-4 text-white"><Send size={18}/></button></form></div>}
