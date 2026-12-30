@@ -22,6 +22,8 @@ import {
   X
 } from 'lucide-react';
 import ListingCard from './components/ListingCard';
+import BookAppointmentModal from './components/appointments/BookAppointmentModal';
+import NotificationBell from './components/notifications/NotificationBell';
 import EmailVerificationBadge from './components/auth/EmailVerificationBadge';
 import EmailVerificationModal from './components/auth/EmailVerificationModal';
 import RegisterForm from './components/auth/RegisterForm';
@@ -29,9 +31,11 @@ import { useSocket } from './hooks/useSocket';
 import { apiCall, getToken, setToken } from './lib/api';
 import { DISTRICTS_BY_PROVINCE, PROPERTY_TYPES } from './lib/constants';
 import CreateListingPage from './pages/CreateListingPage';
+import LandlordAppointmentsPage from './pages/LandlordAppointmentsPage';
 import LandlordListingsPage from './pages/LandlordListingsPage';
 import ListingDetailPage from './pages/ListingDetailPage';
 import MessagesPage from './pages/MessagesPage';
+import TenantAppointmentsPage from './pages/TenantAppointmentsPage';
 
 const HOME_DISTRICTS = ['Tất cả khu vực', ...(DISTRICTS_BY_PROVINCE['TP. Hồ Chí Minh'] || [])];
 
@@ -40,6 +44,8 @@ function parseRoute(pathname) {
   if (clean === '/') return { name: 'home' };
   if (clean === '/landlord/create-listing') return { name: 'create-listing' };
   if (clean === '/landlord/listings') return { name: 'landlord-listings' };
+  if (clean === '/landlord/appointments') return { name: 'landlord-appointments' };
+  if (clean === '/appointments') return { name: 'appointments' };
   if (clean === '/messages') return { name: 'messages' };
   if (clean === '/how') return { name: 'how' };
   if (clean === '/safety') return { name: 'safety' };
@@ -75,6 +81,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [emailModalReason, setEmailModalReason] = useState('');
+  const [bookingListing, setBookingListing] = useState(null);
 
   // Home discovery state (real Supabase data, NO hardcoded demo fallback)
   const [items, setItems] = useState([]);
@@ -368,6 +375,20 @@ function App() {
     }
   }
 
+  function handleBookAppointment(item) {
+    if (!user) {
+      openLoginModal(`/listings/${item.id}`);
+      notify('Vui lòng đăng nhập để đặt lịch xem phòng.', 'error');
+      return;
+    }
+    const ownerId = item.landlord_id || item.user_id;
+    if (ownerId === user.id) {
+      notify('Bạn không thể đặt lịch xem phòng của chính mình.', 'error');
+      return;
+    }
+    setBookingListing(item);
+  }
+
   function handleLogout() {
     setToken('');
     setUser(null);
@@ -376,6 +397,8 @@ function App() {
       route.name === 'create-listing' ||
       route.name === 'edit-listing' ||
       route.name === 'landlord-listings' ||
+      route.name === 'landlord-appointments' ||
+      route.name === 'appointments' ||
       route.name === 'messages'
     ) {
       navigate('/');
@@ -430,6 +453,15 @@ function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => navigate('/appointments')}
+                  className={`hover:text-brand-600 ${
+                    route.name === 'appointments' ? 'text-brand-700 font-bold' : ''
+                  }`}
+                >
+                  Lịch hẹn
+                </button>
+                <button
+                  type="button"
                   onClick={() => navigate('/messages')}
                   className={`flex items-center gap-1.5 hover:text-brand-600 ${
                     route.name === 'messages' ? 'text-brand-700 font-bold' : ''
@@ -459,6 +491,12 @@ function App() {
           <div className="flex items-center gap-2">
             {user ? (
               <>
+                <NotificationBell
+                  user={user}
+                  socket={socket}
+                  onNavigate={navigate}
+                  onNotify={notify}
+                />
                 <button
                   type="button"
                   onClick={openProfile}
@@ -539,6 +577,20 @@ function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => navigate('/landlord/appointments')}
+                    className="rounded-xl px-3 py-2.5 text-left hover:bg-slate-50"
+                  >
+                    Quản lý lịch xem phòng
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/appointments')}
+                    className="rounded-xl px-3 py-2.5 text-left hover:bg-slate-50"
+                  >
+                    Lịch hẹn của tôi
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => navigate('/messages')}
                     className="rounded-xl px-3 py-2.5 text-left hover:bg-slate-50"
                   >
@@ -586,7 +638,7 @@ function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 pb-20 sm:px-5">
-        {!authChecked && (route.name === 'create-listing' || route.name === 'edit-listing' || route.name === 'landlord-listings' || route.name === 'messages') ? (
+        {!authChecked && (route.name === 'create-listing' || route.name === 'edit-listing' || route.name === 'landlord-listings' || route.name === 'landlord-appointments' || route.name === 'appointments' || route.name === 'messages') ? (
           <div className="flex flex-col items-center justify-center py-28 text-slate-500">
             <Loader2 size={28} className="animate-spin text-brand-600" />
           </div>
@@ -614,6 +666,22 @@ function App() {
             onNavigate={navigate}
             onNotify={notify}
           />
+        ) : route.name === 'landlord-appointments' ? (
+          <LandlordAppointmentsPage
+            user={user}
+            socket={socket}
+            onRequireLogin={() => openLoginModal('/landlord/appointments')}
+            onNavigate={navigate}
+            onNotify={notify}
+          />
+        ) : route.name === 'appointments' ? (
+          <TenantAppointmentsPage
+            user={user}
+            socket={socket}
+            onRequireLogin={() => openLoginModal('/appointments')}
+            onNavigate={navigate}
+            onNotify={notify}
+          />
         ) : route.name === 'detail' ? (
           <ListingDetailPage
             listingId={route.id}
@@ -621,6 +689,7 @@ function App() {
             isFavorite={favoriteIds.has(route.id)}
             onToggleFavorite={handleToggleFavorite}
             onOpenChat={handleOpenChat}
+            onBookAppointment={handleBookAppointment}
             onNavigate={navigate}
           />
         ) : route.name === 'messages' ? (
@@ -1211,6 +1280,17 @@ function App() {
           </div>
         </div>
       )}
+      {/* Book Viewing Appointment Modal */}
+      <BookAppointmentModal
+        open={Boolean(bookingListing)}
+        listing={bookingListing}
+        onClose={() => setBookingListing(null)}
+        onBooked={() => {
+          notify('Đã gửi yêu cầu đặt lịch xem phòng!', 'success');
+          navigate('/appointments');
+        }}
+      />
+
       {/* Email Verification Modal (for existing accounts & policy prompts) */}
       <EmailVerificationModal
         open={emailModalOpen}

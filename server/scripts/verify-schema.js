@@ -143,11 +143,35 @@ async function run() {
     console.log('✅ Bảng public.email_verification_sessions: sẵn sàng.');
   }
 
+  // 3d. Check viewing_appointments & notifications tables
+  const { error: apptErr } = await db
+    .from('viewing_appointments')
+    .select('id,listing_id,tenant_id,landlord_id,scheduled_at,status')
+    .limit(1);
+  if (apptErr) {
+    console.error('❌ Bảng public.viewing_appointments chưa sẵn sàng:', apptErr.message);
+    hasError = true;
+  } else {
+    console.log('✅ Bảng public.viewing_appointments: sẵn sàng.');
+  }
+
+  const { error: notifErr } = await db
+    .from('notifications')
+    .select('id,user_id,type,title,is_read')
+    .limit(1);
+  if (notifErr) {
+    console.error('❌ Bảng public.notifications chưa sẵn sàng:', notifErr.message);
+    hasError = true;
+  } else {
+    console.log('✅ Bảng public.notifications: sẵn sàng.');
+  }
+
   if (hasError) {
     console.log('\n👉 Hãy chạy các file migration trong Supabase Dashboard → SQL Editor:');
     console.log('   - supabase/migrations/20261222_landlord_listings.sql');
     console.log('   - supabase/migrations/20261227_realtime_chat.sql');
     console.log('   - supabase/migrations/20261229_email_verification.sql');
+    console.log('   - supabase/migrations/20261231_viewing_appointments.sql');
     process.exit(1);
   }
 

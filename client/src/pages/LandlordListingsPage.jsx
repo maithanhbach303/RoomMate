@@ -162,13 +162,22 @@ export default function LandlordListingsPage({
             Theo dõi trạng thái, lượt xem và cập nhật thông tin các phòng cho thuê của bạn.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate('/landlord/create-listing')}
-          className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-700"
-        >
-          <Plus size={18} /> Đăng tin mới
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('/landlord/appointments')}
+            className="inline-flex items-center gap-2 rounded-xl border border-brand-200 bg-brand-50 px-4 py-3 text-sm font-bold text-brand-700 hover:bg-brand-100"
+          >
+            Quản lý lịch xem phòng
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/landlord/create-listing')}
+            className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-5 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-700"
+          >
+            <Plus size={18} /> Đăng tin mới
+          </button>
+        </div>
       </div>
 
       {/* Summary KPI cards */}

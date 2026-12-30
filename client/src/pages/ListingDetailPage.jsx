@@ -35,6 +35,7 @@ export default function ListingDetailPage({
   isFavorite = false,
   onToggleFavorite,
   onOpenChat,
+  onBookAppointment,
   onNavigate
 }) {
   const [item, setItem] = useState(null);
@@ -377,11 +378,21 @@ export default function ListingDetailPage({
             </div>
 
             <div className="mt-5 space-y-2.5">
+              {!isOwner && item.status === 'ACTIVE' && (
+                <button
+                  type="button"
+                  onClick={() => onBookAppointment?.(item)}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-700"
+                >
+                  <Calendar size={18} /> Đặt lịch xem phòng
+                </button>
+              )}
+
               {!isOwner && (
                 <button
                   type="button"
                   onClick={() => onOpenChat?.(item)}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-brand-600 px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-brand-700"
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-brand-600 bg-brand-50 px-4 py-3 text-sm font-bold text-brand-700 hover:bg-brand-100"
                 >
                   <MessageCircle size={18} /> Nhắn tin trong RoomMate
                 </button>

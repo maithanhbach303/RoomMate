@@ -12,6 +12,13 @@ import { auth, optionalAuth } from './middleware.js';
 import { createEmailMailer, getEmailOtpStatus } from './auth/emailMailer.js';
 import { OTP_TTL_MINUTES, RESEND_COOLDOWN_SECONDS, createEmailOtpService } from './auth/emailOtpService.js';
 import { attachSocketServer } from './chat/socketServer.js';
+import { createAppointmentService, formatVNTime } from './appointments/appointmentService.js';
+import {
+  createAndEmitNotification,
+  listNotifications,
+  markAllNotificationsRead,
+  markNotificationRead
+} from './notifications/notificationService.js';
 import {
   getConversationMessages,
   getOrCreateConversation,
@@ -77,6 +84,7 @@ const otpService = createEmailOtpService({
   mailer: emailMailer,
   jwtSecret: SECRET
 });
+const appointmentService = createAppointmentService();
 
 const fail = (res, error, status = 500, extra = {}) =>
   res.status(status).json({ error, ...extra });
@@ -1334,6 +1342,260 @@ app.post('/api/messages', auth, async (req, res) => {
     });
   } catch (err) {
     return fail(res, err.message || 'Không thể gửi tin nhắn.', err.status || 500);
+  }
+});
+
+// ==================== VIEWING APPOINTMENTS (TENANT) ====================
+app.post('/api/appointments', auth, async (req, res) => {
+  const { listing_id, scheduled_at, message = '' } = req.body || {};
+  try {
+    const appointment = await appointmentService.createAppointment(db, {
+      tenantId: req.user.id,
+      listingId: listing_id,
+      scheduledAt: scheduled_at,
+      message
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: appointment.landlord_id,
+      type: 'appointment_created',
+      title: 'Yêu cầu xem phòng mới',
+      body: `${appointment.tenant_name} muốn xem phòng "${appointment.listing?.title || ''}" lúc ${formatVNTime(appointment.scheduled_at)}.`,
+      data: { appointment_id: appointment.id, listing_id: appointment.listing_id, role: 'landlord' }
+    });
+
+    return res.status(201).json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể đặt lịch xem phòng.', err.status || 500, {
+      ...(err.code ? { code: err.code } : {})
+    });
+  }
+});
+
+app.get('/api/appointments/my', auth, async (req, res) => {
+  try {
+    const appointments = await appointmentService.listTenantAppointments(db, req.user.id, {
+      status: req.query.status || 'all'
+    });
+    return res.json({ appointments });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải danh sách lịch hẹn.', err.status || 500);
+  }
+});
+
+app.get('/api/appointments/:id', auth, async (req, res) => {
+  try {
+    const appointment = await appointmentService.getAppointmentById(
+      db,
+      req.params.id,
+      req.user.id
+    );
+    return res.json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải lịch hẹn.', err.status || 500);
+  }
+});
+
+app.patch('/api/appointments/:id/cancel', auth, async (req, res) => {
+  try {
+    const appointment = await appointmentService.cancelAppointment(db, {
+      appointmentId: req.params.id,
+      tenantId: req.user.id,
+      cancellationReason: req.body?.cancellation_reason || req.body?.reason || ''
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: appointment.landlord_id,
+      type: 'appointment_cancelled',
+      title: 'Người thuê đã hủy lịch xem phòng',
+      body: `${appointment.tenant_name} đã hủy lịch xem "${appointment.listing?.title || ''}" (${formatVNTime(appointment.scheduled_at)}).`,
+      data: { appointment_id: appointment.id, listing_id: appointment.listing_id, role: 'landlord' }
+    });
+
+    return res.json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể hủy lịch hẹn.', err.status || 500);
+  }
+});
+
+app.patch('/api/appointments/:id/accept-reschedule', auth, async (req, res) => {
+  try {
+    const appointment = await appointmentService.acceptReschedule(db, {
+      appointmentId: req.params.id,
+      tenantId: req.user.id
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: appointment.landlord_id,
+      type: 'appointment_reschedule_accepted',
+      title: 'Người thuê đã đồng ý đổi lịch',
+      body: `${appointment.tenant_name} đã xác nhận lịch xem mới lúc ${formatVNTime(appointment.scheduled_at)} cho "${appointment.listing?.title || ''}".`,
+      data: { appointment_id: appointment.id, listing_id: appointment.listing_id, role: 'landlord' }
+    });
+
+    return res.json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể chấp nhận đề xuất đổi lịch.', err.status || 500, {
+      ...(err.code ? { code: err.code } : {})
+    });
+  }
+});
+
+app.patch('/api/appointments/:id/reject-reschedule', auth, async (req, res) => {
+  try {
+    const appointment = await appointmentService.rejectReschedule(db, {
+      appointmentId: req.params.id,
+      tenantId: req.user.id,
+      cancellationReason: req.body?.cancellation_reason || req.body?.reason || ''
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: appointment.landlord_id,
+      type: 'appointment_reschedule_rejected',
+      title: 'Người thuê từ chối đề xuất đổi lịch',
+      body: `${appointment.tenant_name} đã từ chối đổi lịch xem "${appointment.listing?.title || ''}".`,
+      data: { appointment_id: appointment.id, listing_id: appointment.listing_id, role: 'landlord' }
+    });
+
+    return res.json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể từ chối đề xuất đổi lịch.', err.status || 500);
+  }
+});
+
+// ==================== VIEWING APPOINTMENTS (LANDLORD) ====================
+app.get('/api/landlord/appointments', auth, async (req, res) => {
+  try {
+    const appointments = await appointmentService.listLandlordAppointments(db, req.user.id, {
+      status: req.query.status || 'all',
+      listingId: req.query.listing_id || '',
+      date: req.query.date || ''
+    });
+    return res.json({ appointments });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải danh sách lịch xem phòng.', err.status || 500);
+  }
+});
+
+app.patch('/api/landlord/appointments/:id/confirm', auth, async (req, res) => {
+  try {
+    const appointment = await appointmentService.confirmAppointment(db, {
+      appointmentId: req.params.id,
+      landlordId: req.user.id,
+      landlordNote: req.body?.landlord_note || ''
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: appointment.tenant_id,
+      type: 'appointment_confirmed',
+      title: 'Lịch xem phòng đã được xác nhận',
+      body: `Chủ trọ đã xác nhận lịch xem "${appointment.listing?.title || ''}" lúc ${formatVNTime(appointment.scheduled_at)}.`,
+      data: { appointment_id: appointment.id, listing_id: appointment.listing_id, role: 'tenant' }
+    });
+
+    return res.json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể xác nhận lịch hẹn.', err.status || 500, {
+      ...(err.code ? { code: err.code } : {})
+    });
+  }
+});
+
+app.patch('/api/landlord/appointments/:id/reject', auth, async (req, res) => {
+  try {
+    const appointment = await appointmentService.rejectAppointment(db, {
+      appointmentId: req.params.id,
+      landlordId: req.user.id,
+      rejectionReason: req.body?.rejection_reason || req.body?.reason || ''
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: appointment.tenant_id,
+      type: 'appointment_rejected',
+      title: 'Lịch xem phòng bị từ chối',
+      body: `Chủ trọ đã từ chối lịch xem "${appointment.listing?.title || ''}". Lý do: ${appointment.rejection_reason}`,
+      data: { appointment_id: appointment.id, listing_id: appointment.listing_id, role: 'tenant' }
+    });
+
+    return res.json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể từ chối lịch hẹn.', err.status || 500);
+  }
+});
+
+app.patch('/api/landlord/appointments/:id/reschedule', auth, async (req, res) => {
+  try {
+    const appointment = await appointmentService.proposeReschedule(db, {
+      appointmentId: req.params.id,
+      landlordId: req.user.id,
+      proposedAt: req.body?.proposed_at,
+      landlordNote: req.body?.landlord_note || ''
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: appointment.tenant_id,
+      type: 'appointment_reschedule_proposed',
+      title: 'Chủ trọ đề xuất đổi lịch xem phòng',
+      body: `Thời gian đề xuất mới cho "${appointment.listing?.title || ''}": ${formatVNTime(appointment.proposed_at)}.`,
+      data: { appointment_id: appointment.id, listing_id: appointment.listing_id, role: 'tenant' }
+    });
+
+    return res.json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể đề xuất đổi lịch.', err.status || 500, {
+      ...(err.code ? { code: err.code } : {})
+    });
+  }
+});
+
+app.patch('/api/landlord/appointments/:id/complete', auth, async (req, res) => {
+  try {
+    const appointment = await appointmentService.completeAppointment(db, {
+      appointmentId: req.params.id,
+      landlordId: req.user.id
+    });
+
+    await createAndEmitNotification(db, socketCtx.io, {
+      userId: appointment.tenant_id,
+      type: 'appointment_completed',
+      title: 'Buổi xem phòng đã hoàn thành',
+      body: `Chủ trọ đã đánh dấu hoàn thành lịch xem "${appointment.listing?.title || ''}".`,
+      data: { appointment_id: appointment.id, listing_id: appointment.listing_id, role: 'tenant' }
+    });
+
+    return res.json({ appointment });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể hoàn thành lịch hẹn.', err.status || 500);
+  }
+});
+
+// ==================== NOTIFICATIONS ====================
+app.get('/api/notifications', auth, async (req, res) => {
+  try {
+    const result = await listNotifications(db, req.user.id, { limit: req.query.limit || 30 });
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải thông báo.', err.status || 500);
+  }
+});
+
+app.patch('/api/notifications/read-all', auth, async (req, res) => {
+  try {
+    const result = await markAllNotificationsRead(db, req.user.id);
+    return res.json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể cập nhật thông báo.', err.status || 500);
+  }
+});
+
+app.patch('/api/notifications/:id/read', auth, async (req, res) => {
+  if (!isValidUuid(req.params.id)) return fail(res, 'Mã thông báo không hợp lệ.', 400);
+  try {
+    const notification = await markNotificationRead(db, req.params.id, req.user.id);
+    if (!notification) return fail(res, 'Không tìm thấy thông báo.', 404);
+    return res.json({ notification });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể cập nhật thông báo.', err.status || 500);
   }
 });
 
