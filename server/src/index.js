@@ -1,255 +1,1416 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import express from 'express';
-import { createServer } from 'http';
-import { Server } from 'socket.io';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import db from './db.js';
-import { auth } from './middleware.js';
+import { auth, optionalAuth } from './middleware.js';
+import { createEmailMailer, getEmailOtpStatus } from './auth/emailMailer.js';
+import { OTP_TTL_MINUTES, RESEND_COOLDOWN_SECONDS, createEmailOtpService } from './auth/emailOtpService.js';
+import { attachSocketServer } from './chat/socketServer.js';
+import {
+  getConversationMessages,
+  getOrCreateConversation,
+  listConversations,
+  markMessagesDelivered,
+  markMessagesRead,
+  persistMessage
+} from './chat/chatService.js';
+import {
+  deleteFromCloudinary,
+  isCloudinaryConfigured,
+  isOwnedCloudinaryPublicId,
+  uploadBufferToCloudinary
+} from './cloudinary.js';
+import { parseMultipart } from './multipart.js';
+import {
+  LISTING_STATUSES,
+  MAX_IMAGES_PER_LISTING,
+  canTransitionStatus,
+  formatListingsResponse,
+  isValidUuid,
+  normalizeImageUrls,
+  sanitizePostgrestSearch,
+  validateImageFile,
+  validateListingPayload
+} from './listingHelpers.js';
 
-const app=express(), PORT=process.env.PORT||4000;
-const httpServer=createServer(app);
-const SECRET=process.env.JWT_SECRET;
-if(!SECRET || SECRET.length<32) throw new Error('JWT_SECRET must contain at least 32 characters.');
+const app = express();
+const server = http.createServer(app);
+const PORT = process.env.PORT || 4000;
+const SECRET = process.env.JWT_SECRET;
+const AUTO_APPROVE_LISTINGS = process.env.AUTO_APPROVE_LISTINGS !== 'false';
+const CLIENT_ORIGINS = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
 
-const allowedOrigins=(process.env.CLIENT_ORIGIN||'http://localhost:5173').split(',').map(s=>s.trim());
-const io=new Server(httpServer,{
- cors:{origin:allowedOrigins,methods:['GET','POST']}
+if (!SECRET || SECRET.length < 32) {
+  throw new Error('JWT_SECRET must contain at least 32 characters.');
+}
+
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+app.use(
+  cors({
+    origin: CLIENT_ORIGINS,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization']
+  })
+);
+app.use(express.json({ limit: '1mb' }));
+app.use(morgan('dev'));
+
+// Initialize Socket.IO on the same HTTP server using existing JWT secret
+const socketCtx = attachSocketServer(server, {
+  db,
+  jwtSecret: SECRET,
+  clientOrigins: CLIENT_ORIGINS
 });
 
-// Xác thực kết nối realtime bằng JWT mà RoomMate đang sử dụng.
-io.use((socket,next)=>{
- try{
-  const userToken=socket.handshake.auth?.token;
-  if(!userToken)return next(new Error('Chưa đăng nhập'));
-  const decoded=jwt.verify(userToken,SECRET);
-  socket.data.userId=decoded.id;
-  next();
- }catch{next(new Error('Token không hợp lệ'));}
+const emailMailer = createEmailMailer();
+const otpService = createEmailOtpService({
+  db,
+  mailer: emailMailer,
+  jwtSecret: SECRET
 });
 
-// Mỗi người dùng chỉ tham gia phòng riêng của chính họ.
-io.on('connection',socket=>{
- socket.join(`user:${socket.data.userId}`);
+const fail = (res, error, status = 500, extra = {}) =>
+  res.status(status).json({ error, ...extra });
+const publicUser = u => ({
+  id: u.id,
+  name: u.name,
+  email: u.email,
+  email_verified: Boolean(u.email_verified),
+  email_verified_at: u.email_verified_at || null
 });
-app.use(helmet());
-app.use(cors({origin:(process.env.CLIENT_ORIGIN||'http://localhost:5173').split(',').map(s=>s.trim())}));
-app.use(express.json({limit:'1mb'})); app.use(morgan('dev'));
+const tokenFor = u => jwt.sign({ id: u.id, email: u.email }, SECRET, { expiresIn: '7d' });
+const getUser = async id => db.from('users').select('*').eq('id', id).maybeSingle();
+const isOwnerOf = (listing, userId) =>
+  Boolean(userId && (listing.landlord_id === userId || listing.user_id === userId));
+const getClientIp = req =>
+  String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || 'unknown';
 
-const fail=(res,error,status=500)=>res.status(status).json({error});
-const publicUser=u=>({id:u.id,name:u.name,email:u.email});
-const tokenFor=u=>jwt.sign({id:u.id,email:u.email},SECRET,{expiresIn:'7d'});
-const getUser=async id=>db.from('users').select('*').eq('id',id).maybeSingle();
+async function requireVerifiedEmail(userId, actionLabel = 'thực hiện thao tác này') {
+  const { data: u, error } = await db
+    .from('users')
+    .select('id,email_verified')
+    .eq('id', userId)
+    .maybeSingle();
+  if (error || !u) return { ok: false, status: 401, error: 'Không thể xác thực tài khoản.' };
+  if (!u.email_verified) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'EMAIL_VERIFICATION_REQUIRED',
+      error: `Vui lòng xác minh địa chỉ email bằng mã OTP trước khi ${actionLabel}.`
+    };
+  }
+  return { ok: true };
+}
 
-app.get('/api/health', async (_, res) => {
-  console.log('HEALTH ROUTE VERSION: DEBUG-2026');
+const LISTING_SELECT = '*,users!listings_landlord_id_fkey(id,name,created_at,email_verified)';
 
+// Health check
+app.get('/api/health', async (_req, res) => {
   try {
-    console.log('URL EXISTS:', !!process.env.SUPABASE_URL);
-    console.log('KEY EXISTS:', !!process.env.SUPABASE_SERVICE_ROLE_KEY);
-
-    const result = await db
-      .from('users')
-      .select('id')
-      .limit(1);
-
-    console.log('SUPABASE RESULT:', result);
-
-    return res.status(result.error ? 503 : 200).json({
-      ok: !result.error,
-      error: result.error?.message || null,
-      code: result.error?.code || null,
-      details: result.error?.details || null
+    const { error } = await db.from('users').select('id').limit(1);
+    return res.status(error ? 503 : 200).json({
+      ok: !error,
+      database: 'supabase',
+      cloudinary: isCloudinaryConfigured(),
+      error: error?.message || null
     });
-
   } catch (err) {
-    console.error('DEBUG ERROR:', err);
-
     return res.status(503).json({
       ok: false,
-      error: err?.message || String(err),
-      type: typeof err
+      database: 'supabase',
+      cloudinary: isCloudinaryConfigured(),
+      error: err?.message || 'Database health check failed'
     });
   }
 });
 
-app.post('/api/auth/register',async(req,res)=>{
- const {name,email,password}=req.body||{};
- if(!name?.trim()||!email?.trim()||!password||password.length<8)return fail(res,'Nhập tên, email và mật khẩu ít nhất 8 ký tự.',400);
- const normalized=email.trim().toLowerCase();
- const {data:existing,error:lookupError}=await db.from('users').select('id').eq('email',normalized).maybeSingle();
- if(lookupError)return fail(res,'Không thể kiểm tra tài khoản.');
- if(existing)return fail(res,'Email này đã được sử dụng.',409);
- const {data:user,error}=await db.from('users').insert({name:name.trim(),email:normalized,password_hash:await bcrypt.hash(password,12)}).select().single();
- if(error)return fail(res,'Không thể tạo tài khoản.');
- const {error:profileError}=await db.from('profiles').insert({user_id:user.id});
- if(profileError){await db.from('users').delete().eq('id',user.id);return fail(res,'Không thể tạo hồ sơ tài khoản.');}
- res.status(201).json({token:tokenFor(user),user:publicUser(user)});
-});
-app.post('/api/auth/login',async(req,res)=>{
- const {email,password}=req.body||{};
- const {data:user,error}=await db.from('users').select('*').eq('email',(email||'').trim().toLowerCase()).maybeSingle();
- if(error)return fail(res,'Không thể đăng nhập.');
- if(!user||!await bcrypt.compare(password||'',user.password_hash))return fail(res,'Email hoặc mật khẩu chưa chính xác.',401);
- res.json({token:tokenFor(user),user:publicUser(user)});
-});
-app.get('/api/auth/me',auth,async(req,res)=>{
- const {data:user,error}=await getUser(req.user.id);
- if(error)return fail(res,'Không thể tải tài khoản.');
- if(!user)return fail(res,'Không tìm thấy tài khoản.',404);
- res.json({user:publicUser(user)});
+// ==================== AUTH & EMAIL OTP ====================
+app.get('/api/auth/otp-status', (_req, res) => {
+  return res.json({
+    ...getEmailOtpStatus(),
+    expires_in_seconds: OTP_TTL_MINUTES * 60,
+    resend_cooldown_seconds: RESEND_COOLDOWN_SECONDS
+  });
 });
 
-app.get('/api/listings',async(req,res)=>{
- const {q='',city='',district='',gender='',minPrice='',maxPrice='',page='1'}=req.query;
- let query=db.from('listings').select('*,users!listings_user_id_fkey(name)',{count:'exact'});
- if(q)query=query.or(`title.ilike.%${q}%,description.ilike.%${q}%`);
- if(city)query=query.eq('city',city);
- if(district)query=query.ilike('district',`%${district}%`);
- if(gender&&gender!=='Tất cả')query=query.or(`gender_preference.eq.${gender},gender_preference.eq.Không yêu cầu`);
- if(minPrice!=='')query=query.gte('price',Number(minPrice));
- if(maxPrice!=='')query=query.lte('price',Number(maxPrice));
- const p=Math.max(1,Number(page)||1),limit=12;
- const {data,error,count}=await query.order('created_at',{ascending:false}).range((p-1)*limit,p*limit-1);
- if(error)return fail(res,'Không thể tải danh sách tin đăng.');
- const items=(data||[]).map(({users,...l})=>({...l,owner_name:users?.name||'Thành viên RoomMate'}));
- res.json({items,total:count||0,page:p,pages:Math.ceil((count||0)/limit)});
-});
-app.get('/api/listings/:id',async(req,res)=>{
- const {data,error}=await db.from('listings').select('*,users!listings_user_id_fkey(name)').eq('id',req.params.id).maybeSingle();
- if(error)return fail(res,'Không thể tải tin đăng.');
- if(!data)return fail(res,'Tin đăng không tồn tại.',404);
- const {users,...item}=data;res.json({item:{...item,owner_name:users?.name}});
-});
-app.post('/api/listings',auth,async(req,res)=>{
- const b=req.body||{};
- if(!b.title?.trim()||!b.description?.trim()||!b.city?.trim()||!b.district?.trim()||!Number.isFinite(Number(b.price))||Number(b.price)<=0)return fail(res,'Vui lòng nhập đủ thông tin hợp lệ.',400);
- const payload={user_id:req.user.id,title:b.title.trim(),description:b.description.trim(),city:b.city.trim(),district:b.district.trim(),price:Number(b.price),gender_preference:b.gender_preference||'Không yêu cầu',move_in:b.move_in||'',room_type:b.room_type||'Ở ghép'};
- const {data,error}=await db.from('listings').insert(payload).select().single();
- if(error)return fail(res,'Không thể đăng tin.');
- res.status(201).json({item:data});
-});
-app.patch('/api/listings/:id',auth,async(req,res)=>{
- const {data:item,error}=await db.from('listings').select('*').eq('id',req.params.id).maybeSingle();
- if(error)return fail(res,'Không thể tải tin đăng.');
- if(!item)return fail(res,'Không tìm thấy tin đăng.',404);
- if(item.user_id!==req.user.id)return fail(res,'Bạn không có quyền sửa tin này.',403);
- const fields=['title','description','city','district','price','gender_preference','move_in','room_type'],updates={};
- for(const k of fields)if(req.body[k]!==undefined)updates[k]=req.body[k];
- if(!Object.keys(updates).length)return res.json({item});
- const {data,error:updateError}=await db.from('listings').update(updates).eq('id',item.id).select().single();
- if(updateError)return fail(res,'Không thể cập nhật tin đăng.');
- res.json({item:data});
-});
-app.delete('/api/listings/:id',auth,async(req,res)=>{
- const {data:item,error}=await db.from('listings').select('id,user_id').eq('id',req.params.id).maybeSingle();
- if(error)return fail(res,'Không thể tải tin đăng.');
- if(!item)return fail(res,'Không tìm thấy tin đăng.',404);
- if(item.user_id!==req.user.id)return fail(res,'Bạn không có quyền xóa tin này.',403);
- const {error:deleteError}=await db.from('listings').delete().eq('id',item.id);
- if(deleteError)return fail(res,'Không thể xóa tin đăng.');
- res.json({ok:true});
+app.post('/api/auth/send-otp', optionalAuth, async (req, res) => {
+  const { email, purpose = 'register' } = req.body || {};
+  try {
+    const result = await otpService.sendOtp({
+      rawEmail: email,
+      purpose,
+      userId: req.user?.id || null,
+      ip: getClientIp(req)
+    });
+    return res.status(200).json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi mã OTP email.', err.status || 500, {
+      ...(err.retry_after !== undefined ? { retry_after: err.retry_after } : {})
+    });
+  }
 });
 
-app.get('/api/profile/me',auth,async(req,res)=>{
- const [{data:user,error:userError},{data:profile,error:profileError}]=await Promise.all([
-  db.from('users').select('name,email').eq('id',req.user.id).single(),
-  db.from('profiles').select('*').eq('user_id',req.user.id).maybeSingle()
- ]);
- if(userError||profileError)return fail(res,'Không thể tải hồ sơ.');
- res.json({profile:{...user,...(profile||{})}});
+app.post('/api/auth/resend-otp', optionalAuth, async (req, res) => {
+  const { session_id, email, purpose = 'register' } = req.body || {};
+  try {
+    const result = await otpService.resendOtp({
+      sessionId: session_id,
+      rawEmail: email,
+      purpose,
+      userId: req.user?.id || null,
+      ip: getClientIp(req)
+    });
+    return res.status(200).json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi lại mã OTP email.', err.status || 500, {
+      ...(err.retry_after !== undefined ? { retry_after: err.retry_after } : {})
+    });
+  }
 });
-app.put('/api/profile/me',auth,async(req,res)=>{
- const {name,phone,gender,occupation,bio,habits}=req.body||{};
- if(name?.trim()){const {error}=await db.from('users').update({name:name.trim()}).eq('id',req.user.id);if(error)return fail(res,'Không thể cập nhật tên.');}
- const {error}=await db.from('profiles').upsert({user_id:req.user.id,phone:phone||'',gender:gender||'',occupation:occupation||'',bio:bio||'',habits:habits||''},{onConflict:'user_id'});
- if(error)return fail(res,'Không thể lưu hồ sơ.');
- res.json({ok:true});
+
+app.post('/api/auth/verify-otp', optionalAuth, async (req, res) => {
+  const { session_id, code } = req.body || {};
+  try {
+    const result = await otpService.verifyOtp({
+      sessionId: session_id,
+      code,
+      userId: req.user?.id || null
+    });
+    return res.status(200).json(result);
+  } catch (err) {
+    return fail(res, err.message || 'Không thể xác minh mã OTP.', err.status || 500, {
+      ...(err.remaining_attempts !== undefined
+        ? { remaining_attempts: err.remaining_attempts }
+        : {}),
+      ...(err.locked ? { locked: true } : {})
+    });
+  }
+});
+
+app.post('/api/auth/register', async (req, res) => {
+  const { name, email, password, confirm_password, email_verification_token } = req.body || {};
+  if (!name?.trim() || !email?.trim() || !password || password.length < 8) {
+    return fail(res, 'Nhập tên, email và mật khẩu ít nhất 8 ký tự.', 400);
+  }
+  if (confirm_password !== undefined && password !== confirm_password) {
+    return fail(res, 'Mật khẩu xác nhận chưa khớp.', 400);
+  }
+
+  const normalized = email.trim().toLowerCase();
+  const { data: existing, error: lookupError } = await db
+    .from('users')
+    .select('id')
+    .eq('email', normalized)
+    .maybeSingle();
+  if (lookupError) return fail(res, 'Không thể kiểm tra tài khoản.');
+  if (existing) return fail(res, 'Email này đã được sử dụng.', 409);
+
+  // Verify signed email OTP proof issued by backend /api/auth/verify-otp
+  let verifiedEmail;
+  try {
+    verifiedEmail = await otpService.consumeRegistrationProof(email_verification_token, normalized);
+  } catch (err) {
+    return fail(res, err.message || 'Email chưa được xác minh bằng mã OTP.', err.status || 400);
+  }
+
+  const { data: user, error } = await db
+    .from('users')
+    .insert({
+      name: name.trim(),
+      email: verifiedEmail.email,
+      password_hash: await bcrypt.hash(password, 12),
+      email_verified: true,
+      email_verified_at: verifiedEmail.verifiedAt
+    })
+    .select()
+    .single();
+  if (error) {
+    if (error.code === '23505') {
+      return fail(res, 'Email này đã được sử dụng.', 409);
+    }
+    return fail(res, 'Không thể tạo tài khoản.');
+  }
+
+  const { error: profileError } = await db.from('profiles').insert({ user_id: user.id });
+  if (profileError) {
+    await db.from('users').delete().eq('id', user.id);
+    return fail(res, 'Không thể tạo hồ sơ tài khoản.');
+  }
+  return res.status(201).json({ token: tokenFor(user), user: publicUser(user) });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body || {};
+  const { data: user, error } = await db
+    .from('users')
+    .select('*')
+    .eq('email', (email || '').trim().toLowerCase())
+    .maybeSingle();
+  if (error) return fail(res, 'Không thể đăng nhập.');
+  if (!user || !(await bcrypt.compare(password || '', user.password_hash))) {
+    return fail(res, 'Email hoặc mật khẩu chưa chính xác.', 401);
+  }
+  return res.json({ token: tokenFor(user), user: publicUser(user) });
+});
+
+app.get('/api/auth/me', auth, async (req, res) => {
+  const { data: user, error } = await getUser(req.user.id);
+  if (error) return fail(res, 'Không thể tải tài khoản.');
+  if (!user) return fail(res, 'Không tìm thấy tài khoản.', 404);
+  return res.json({ user: publicUser(user) });
+});
+
+// ==================== PUBLIC LISTINGS ====================
+app.get('/api/listings', async (req, res) => {
+  const {
+    q = '',
+    city = '',
+    province = '',
+    district = '',
+    property_type = '',
+    furnished = '',
+    gender = '',
+    minPrice = '',
+    maxPrice = '',
+    minArea = '',
+    maxArea = '',
+    sort = 'newest',
+    page = '1',
+    limit: rawLimit = '12'
+  } = req.query;
+
+  // Strictly public: only ACTIVE listings are returned.
+  let query = db
+    .from('listings')
+    .select(LISTING_SELECT, { count: 'exact' })
+    .eq('status', 'ACTIVE');
+
+  const safeQ = sanitizePostgrestSearch(q);
+  if (safeQ) {
+    query = query.or(
+      `title.ilike.%${safeQ}%,description.ilike.%${safeQ}%,district.ilike.%${safeQ}%,province.ilike.%${safeQ}%,ward.ilike.%${safeQ}%,address.ilike.%${safeQ}%`
+    );
+  }
+
+  const areaCity = sanitizePostgrestSearch(province || city);
+  if (areaCity) {
+    query = query.or(`province.ilike.%${areaCity}%,city.ilike.%${areaCity}%`);
+  }
+
+  const safeDistrict = sanitizePostgrestSearch(district);
+  if (safeDistrict && safeDistrict !== 'Tất cả khu vực') {
+    query = query.ilike('district', `%${safeDistrict}%`);
+  }
+
+  if (property_type && property_type !== 'Tất cả') {
+    query = query.eq('property_type', String(property_type).trim());
+  }
+
+  if (furnished && furnished !== 'Tất cả') {
+    query = query.eq('furnished', String(furnished).trim());
+  }
+
+  if (gender && gender !== 'Tất cả') {
+    const safeGender = sanitizePostgrestSearch(gender);
+    if (safeGender) {
+      query = query.or(`gender_preference.eq.${safeGender},gender_preference.eq.Không yêu cầu`);
+    }
+  }
+
+  if (minPrice !== '' && Number.isFinite(Number(minPrice))) {
+    query = query.gte('price', Math.max(0, Number(minPrice)));
+  }
+  if (maxPrice !== '' && Number.isFinite(Number(maxPrice))) {
+    query = query.lte('price', Math.max(0, Number(maxPrice)));
+  }
+  if (minArea !== '' && Number.isFinite(Number(minArea))) {
+    query = query.gte('area', Math.max(0, Number(minArea)));
+  }
+  if (maxArea !== '' && Number.isFinite(Number(maxArea))) {
+    query = query.lte('area', Math.max(0, Number(maxArea)));
+  }
+
+  const sortMap = {
+    newest: ['created_at', { ascending: false }],
+    price_asc: ['price', { ascending: true }],
+    price_desc: ['price', { ascending: false }],
+    views: ['views_count', { ascending: false }]
+  };
+  const [sortCol, sortOpts] = sortMap[sort] || sortMap.newest;
+
+  const p = Math.max(1, parseInt(page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(rawLimit, 10) || 12));
+
+  const { data, error, count } = await query
+    .order(sortCol, sortOpts)
+    .range((p - 1) * limit, p * limit - 1);
+
+  if (error) {
+    console.error('GET /api/listings error:', error);
+    return fail(res, 'Không thể tải danh sách tin đăng.');
+  }
+
+  const items = formatListingsResponse(data || [], {
+    viewerId: null,
+    includeContactPhone: true
+  });
+
+  return res.json({
+    items,
+    total: count || 0,
+    page: p,
+    limit,
+    pages: Math.max(1, Math.ceil((count || 0) / limit))
+  });
+});
+
+// ==================== LANDLORD LISTINGS ====================
+app.get('/api/landlord/listings', auth, async (req, res) => {
+  const {
+    status = 'ALL',
+    q = '',
+    sort = 'newest',
+    page = '1',
+    limit: rawLimit = '10'
+  } = req.query;
+
+  let query = db
+    .from('listings')
+    .select(LISTING_SELECT, { count: 'exact' })
+    .eq('landlord_id', req.user.id);
+
+  if (status && status !== 'ALL') {
+    if (!LISTING_STATUSES.includes(status)) {
+      return fail(res, 'Trạng thái lọc không hợp lệ.', 400);
+    }
+    query = query.eq('status', status);
+  }
+
+  const safeQ = sanitizePostgrestSearch(q);
+  if (safeQ) {
+    query = query.or(
+      `title.ilike.%${safeQ}%,district.ilike.%${safeQ}%,province.ilike.%${safeQ}%,ward.ilike.%${safeQ}%,address.ilike.%${safeQ}%`
+    );
+  }
+
+  const sortMap = {
+    newest: ['updated_at', { ascending: false }],
+    created: ['created_at', { ascending: false }],
+    price_asc: ['price', { ascending: true }],
+    price_desc: ['price', { ascending: false }],
+    views: ['views_count', { ascending: false }]
+  };
+  const [sortCol, sortOpts] = sortMap[sort] || sortMap.newest;
+
+  const p = Math.max(1, parseInt(page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(rawLimit, 10) || 10));
+
+  const [{ data, error, count }, { data: statusRows, error: statsError }] = await Promise.all([
+    query.order(sortCol, sortOpts).range((p - 1) * limit, p * limit - 1),
+    db.from('listings').select('status,views_count').eq('landlord_id', req.user.id)
+  ]);
+
+  if (error || statsError) {
+    console.error('GET /api/landlord/listings error:', error || statsError);
+    return fail(res, 'Không thể tải danh sách tin đăng của bạn.');
+  }
+
+  const counts = {
+    ALL: 0,
+    DRAFT: 0,
+    PENDING: 0,
+    ACTIVE: 0,
+    REJECTED: 0,
+    HIDDEN: 0,
+    RENTED: 0
+  };
+  let totalViews = 0;
+  for (const row of statusRows || []) {
+    counts.ALL += 1;
+    if (counts[row.status] !== undefined) counts[row.status] += 1;
+    totalViews += Number(row.views_count || 0);
+  }
+
+  const items = formatListingsResponse(data || [], {
+    viewerId: req.user.id,
+    includeContactPhone: true
+  });
+
+  return res.json({
+    items,
+    total: count || 0,
+    page: p,
+    limit,
+    pages: Math.max(1, Math.ceil((count || 0) / limit)),
+    counts,
+    total_views: totalViews
+  });
+});
+
+// ==================== LISTING DETAIL ====================
+app.get('/api/listings/:id', optionalAuth, async (req, res) => {
+  const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+  }
+
+  const { data, error } = await db
+    .from('listings')
+    .select(LISTING_SELECT)
+    .eq('id', id)
+    .maybeSingle();
+
+  if (error) {
+    console.error('GET /api/listings/:id error:', error);
+    return fail(res, 'Không thể tải tin đăng.');
+  }
+  if (!data) {
+    return fail(res, 'Tin đăng không tồn tại.', 404);
+  }
+
+  const owner = isOwnerOf(data, req.user?.id);
+
+  // Only ACTIVE listings are publicly visible; owners can preview all their own statuses.
+  if (data.status !== 'ACTIVE' && !owner) {
+    return fail(res, 'Tin đăng không khả dụng hoặc đã được ẩn.', 404);
+  }
+
+  let updatedViews = Number(data.views_count || 0);
+  if (data.status === 'ACTIVE' && !owner && req.query.track !== '0') {
+    const { data: rpcViews, error: rpcErr } = await db.rpc('increment_listing_views', {
+      target_listing_id: id
+    });
+    if (!rpcErr && typeof rpcViews === 'number') {
+      updatedViews = rpcViews;
+    } else if (rpcErr) {
+      const nextViews = updatedViews + 1;
+      const { error: incErr } = await db
+        .from('listings')
+        .update({ views_count: nextViews })
+        .eq('id', id);
+      if (!incErr) updatedViews = nextViews;
+    }
+  }
+
+  const [formatted] = formatListingsResponse([{ ...data, views_count: updatedViews }], {
+    viewerId: req.user?.id || null,
+    includeContactPhone: true
+  });
+
+  return res.json({ item: formatted, is_owner: owner });
+});
+
+// ==================== CREATE LISTING ====================
+app.post('/api/listings', auth, async (req, res) => {
+  const rawBody = req.body || {};
+  const requestedStatus = String(rawBody.status || '').toUpperCase().trim();
+
+  // Never trust client landlord_id/user_id; always derive from JWT.
+  let targetStatus;
+  if (requestedStatus === 'DRAFT') {
+    targetStatus = 'DRAFT';
+  } else if (requestedStatus === 'PENDING') {
+    targetStatus = 'PENDING';
+  } else {
+    targetStatus = AUTO_APPROVE_LISTINGS ? 'ACTIVE' : 'PENDING';
+  }
+
+  // Drafts allowed without email verification; publishing requires verified email.
+  if (targetStatus !== 'DRAFT') {
+    const gate = await requireVerifiedEmail(req.user.id, 'đăng tin cho thuê phòng');
+    if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
+  }
+
+  const validation = validateListingPayload(rawBody, {
+    isDraft: targetStatus === 'DRAFT',
+    ownerUserId: req.user.id
+  });
+  if (!validation.ok) {
+    return fail(res, validation.error, 400, { errors: validation.errors });
+  }
+
+  const payload = {
+    ...validation.data,
+    images: validation.data.images || [],
+    landlord_id: req.user.id,
+    user_id: req.user.id,
+    status: targetStatus,
+    views_count: 0
+  };
+
+  const { data, error } = await db
+    .from('listings')
+    .insert(payload)
+    .select(LISTING_SELECT)
+    .single();
+
+  if (error) {
+    console.error('POST /api/listings error:', error);
+    return fail(res, 'Không thể tạo tin đăng. Vui lòng kiểm tra lại dữ liệu.');
+  }
+
+  const [formatted] = formatListingsResponse([data], {
+    viewerId: req.user.id,
+    includeContactPhone: true
+  });
+
+  return res.status(201).json({ item: formatted });
+});
+
+// ==================== UPDATE LISTING (PUT & PATCH) ====================
+async function handleUpdateListing(req, res) {
+  const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+  }
+
+  const { data: existing, error: fetchError } = await db
+    .from('listings')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (fetchError) return fail(res, 'Không thể tải tin đăng.');
+  if (!existing) return fail(res, 'Không tìm thấy tin đăng.', 404);
+  if (!isOwnerOf(existing, req.user.id)) {
+    return fail(res, 'Bạn không có quyền chỉnh sửa tin đăng này.', 403);
+  }
+
+  const rawBody = req.body || {};
+  let nextStatus = existing.status;
+
+  if (rawBody.status !== undefined) {
+    const requested = String(rawBody.status).toUpperCase().trim();
+    const effective =
+      requested === 'ACTIVE' && !AUTO_APPROVE_LISTINGS && existing.status !== 'ACTIVE'
+        ? 'PENDING'
+        : requested;
+    const transition = canTransitionStatus(existing.status, effective);
+    if (!transition.ok) return fail(res, transition.error, 400);
+    if (
+      (effective === 'ACTIVE' || effective === 'PENDING') &&
+      existing.status !== 'ACTIVE' &&
+      existing.status !== 'PENDING'
+    ) {
+      const gate = await requireVerifiedEmail(req.user.id, 'hiển thị tin đăng công khai');
+      if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
+    }
+    nextStatus = effective;
+  }
+
+  const mergedInput = {
+    ...existing,
+    ...rawBody,
+    province: rawBody.province ?? rawBody.city ?? existing.province ?? existing.city,
+    property_type: rawBody.property_type ?? rawBody.room_type ?? existing.property_type ?? existing.room_type
+  };
+
+  const validation = validateListingPayload(mergedInput, {
+    isDraft: nextStatus === 'DRAFT' || nextStatus === 'HIDDEN',
+    ownerUserId: req.user.id
+  });
+  if (!validation.ok) {
+    return fail(res, validation.error, 400, { errors: validation.errors });
+  }
+
+  // Track any owned Cloudinary images removed during update for best-effort cleanup
+  const removedPublicIds = [];
+  if (validation.data.images !== undefined && Array.isArray(existing.images)) {
+    const keptIds = new Set(
+      validation.data.images.map(img => img.public_id).filter(Boolean)
+    );
+    for (const oldImg of existing.images) {
+      if (
+        oldImg?.public_id &&
+        isOwnedCloudinaryPublicId(oldImg.public_id, req.user.id) &&
+        !keptIds.has(oldImg.public_id)
+      ) {
+        removedPublicIds.push(oldImg.public_id);
+      }
+    }
+  }
+
+  const updates = {
+    ...validation.data,
+    status: nextStatus
+  };
+
+  const { data: updated, error: updateError } = await db
+    .from('listings')
+    .update(updates)
+    .eq('id', existing.id)
+    .select(LISTING_SELECT)
+    .single();
+
+  if (updateError) {
+    console.error('UPDATE /api/listings/:id error:', updateError);
+    return fail(res, 'Không thể cập nhật tin đăng.');
+  }
+
+  if (removedPublicIds.length > 0) {
+    Promise.allSettled(removedPublicIds.map(pid => deleteFromCloudinary(pid))).catch(() => {});
+  }
+
+  const [formatted] = formatListingsResponse([updated], {
+    viewerId: req.user.id,
+    includeContactPhone: true
+  });
+
+  return res.json({ item: formatted });
+}
+
+app.put('/api/listings/:id', auth, handleUpdateListing);
+app.patch('/api/listings/:id', auth, handleUpdateListing);
+
+// ==================== UPDATE STATUS ====================
+app.patch('/api/listings/:id/status', auth, async (req, res) => {
+  const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+  }
+
+  const nextStatus = String(req.body?.status || '').toUpperCase().trim();
+  if (!LISTING_STATUSES.includes(nextStatus)) {
+    return fail(res, 'Trạng thái tin đăng không hợp lệ.', 400);
+  }
+
+  const { data: existing, error: fetchError } = await db
+    .from('listings')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (fetchError) return fail(res, 'Không thể tải tin đăng.');
+  if (!existing) return fail(res, 'Không tìm thấy tin đăng.', 404);
+  if (!isOwnerOf(existing, req.user.id)) {
+    return fail(res, 'Bạn không có quyền thay đổi trạng thái tin đăng này.', 403);
+  }
+
+  const transition = canTransitionStatus(existing.status, nextStatus);
+  if (!transition.ok) {
+    return fail(res, transition.error, 400);
+  }
+
+  if (nextStatus === 'ACTIVE' || nextStatus === 'PENDING') {
+    const gate = await requireVerifiedEmail(req.user.id, 'hiển thị tin đăng công khai');
+    if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
+
+    const check = validateListingPayload(existing, { isDraft: false });
+    if (!check.ok) {
+      return fail(
+        res,
+        `Tin đăng chưa đủ thông tin để ${nextStatus === 'ACTIVE' ? 'hiển thị' : 'gửi duyệt'}: ${check.error}`,
+        400,
+        { errors: check.errors }
+      );
+    }
+  }
+
+  const { data: updated, error: updateError } = await db
+    .from('listings')
+    .update({ status: nextStatus })
+    .eq('id', existing.id)
+    .select(LISTING_SELECT)
+    .single();
+
+  if (updateError) {
+    console.error('PATCH /api/listings/:id/status error:', updateError);
+    return fail(res, 'Không thể cập nhật trạng thái tin đăng.');
+  }
+
+  const [formatted] = formatListingsResponse([updated], {
+    viewerId: req.user.id,
+    includeContactPhone: true
+  });
+
+  return res.json({ item: formatted });
+});
+
+// ==================== DELETE LISTING ====================
+app.delete('/api/listings/:id', auth, async (req, res) => {
+  const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+  }
+
+  const { data: item, error } = await db
+    .from('listings')
+    .select('id,landlord_id,user_id,images')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (error) return fail(res, 'Không thể tải tin đăng.');
+  if (!item) return fail(res, 'Không tìm thấy tin đăng.', 404);
+  if (!isOwnerOf(item, req.user.id)) {
+    return fail(res, 'Bạn không có quyền xóa tin đăng này.', 403);
+  }
+
+  const { error: deleteError } = await db.from('listings').delete().eq('id', item.id);
+  if (deleteError) {
+    console.error('DELETE /api/listings/:id error:', deleteError);
+    return fail(res, 'Không thể xóa tin đăng.');
+  }
+
+  // Best-effort cleanup of Cloudinary assets belonging to this user
+  const publicIds = (Array.isArray(item.images) ? item.images : [])
+    .map(img => img?.public_id)
+    .filter(pid => isOwnedCloudinaryPublicId(pid, req.user.id));
+  if (publicIds.length > 0) {
+    Promise.allSettled(publicIds.map(pid => deleteFromCloudinary(pid))).catch(() => {});
+  }
+
+  return res.json({ ok: true });
+});
+
+// Helper: validate & upload multipart files to Cloudinary
+async function handleCloudinaryFilesUpload(req, { subfolder, maxAllowed = MAX_IMAGES_PER_LISTING }) {
+  if (!isCloudinaryConfigured()) {
+    throw Object.assign(
+      new Error(
+        'Chưa cấu hình Cloudinary trên server. Hãy thêm CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET vào server/.env.'
+      ),
+      { status: 503 }
+    );
+  }
+
+  const parsed = await parseMultipart(req, { maxFiles: MAX_IMAGES_PER_LISTING });
+  const uploadedFiles = parsed.files.filter(f => f.size > 0);
+  if (uploadedFiles.length === 0) {
+    throw Object.assign(new Error('Vui lòng chọn ít nhất một tệp hình ảnh hợp lệ.'), { status: 400 });
+  }
+  if (uploadedFiles.length > maxAllowed) {
+    throw Object.assign(
+      new Error(`Chỉ có thể tải thêm tối đa ${maxAllowed} ảnh (giới hạn ${MAX_IMAGES_PER_LISTING} ảnh/tin).`),
+      { status: 400 }
+    );
+  }
+
+  const validated = [];
+  for (const file of uploadedFiles) {
+    const check = validateImageFile(file);
+    if (!check.ok) {
+      throw Object.assign(new Error(`${file.originalName || 'Ảnh'}: ${check.error}`), { status: 400 });
+    }
+    validated.push({ ...file, ...check });
+  }
+
+  const results = [];
+  const createdPublicIds = [];
+  for (let i = 0; i < validated.length; i += 1) {
+    const file = validated[i];
+    try {
+      const uploaded = await uploadBufferToCloudinary(file.buffer, {
+        mimeType: file.mimeType,
+        filename: file.originalName || `room-${i + 1}.${file.extension}`,
+        subfolder
+      });
+      if (uploaded.public_id) createdPublicIds.push(uploaded.public_id);
+      results.push({
+        id: crypto.randomUUID(),
+        url: uploaded.url,
+        public_id: uploaded.public_id,
+        is_cover: false,
+        name: (file.originalName || `room-${i + 1}.${file.extension}`).slice(0, 120)
+      });
+    } catch (err) {
+      // Rollback any images already uploaded in this failed batch
+      if (createdPublicIds.length > 0) {
+        Promise.allSettled(createdPublicIds.map(pid => deleteFromCloudinary(pid))).catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  return { fields: parsed.fields, images: results };
+}
+
+// ==================== DIRECT CLOUDINARY UPLOAD (STEP 4) ====================
+app.post('/api/uploads/images', auth, async (req, res) => {
+  try {
+    const { images } = await handleCloudinaryFilesUpload(req, {
+      subfolder: req.user.id,
+      maxAllowed: MAX_IMAGES_PER_LISTING
+    });
+    return res.status(201).json({ images });
+  } catch (err) {
+    console.error('POST /api/uploads/images error:', err);
+    return fail(res, err.message || 'Không thể tải ảnh lên Cloudinary.', err.status || 500);
+  }
+});
+
+// ==================== LISTING IMAGES (CLOUDINARY OR URL) ====================
+app.post('/api/listings/:id/images', auth, async (req, res) => {
+  const { id } = req.params;
+  if (!isValidUuid(id)) {
+    return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+  }
+
+  const { data: listing, error: fetchError } = await db
+    .from('listings')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (fetchError) return fail(res, 'Không thể tải tin đăng.');
+  if (!listing) return fail(res, 'Không tìm thấy tin đăng.', 404);
+  if (!isOwnerOf(listing, req.user.id)) {
+    return fail(res, 'Bạn không có quyền cập nhật ảnh tin đăng này.', 403);
+  }
+
+  const existingImages = Array.isArray(listing.images) ? listing.images : [];
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  let merged = [];
+
+  if (contentType.includes('multipart/form-data')) {
+    const remaining = MAX_IMAGES_PER_LISTING - existingImages.length;
+    if (remaining <= 0) {
+      return fail(res, `Mỗi tin đăng chỉ được tối đa ${MAX_IMAGES_PER_LISTING} ảnh.`, 400);
+    }
+    try {
+      const { fields, images: uploadedImages } = await handleCloudinaryFilesUpload(req, {
+        subfolder: `${req.user.id}/${listing.id}`,
+        maxAllowed: remaining
+      });
+      const coverIndex =
+        fields.coverIndex !== undefined && fields.coverIndex !== '' && Number.isInteger(Number(fields.coverIndex))
+          ? Number(fields.coverIndex)
+          : -1;
+      if (coverIndex >= 0 && coverIndex < uploadedImages.length) {
+        uploadedImages[coverIndex].is_cover = true;
+        merged = [
+          ...existingImages.map(img => ({ ...img, is_cover: false })),
+          ...uploadedImages
+        ];
+      } else {
+        merged = [...existingImages, ...uploadedImages];
+      }
+    } catch (err) {
+      return fail(res, err.message || 'Không thể tải ảnh lên Cloudinary.', err.status || 400);
+    }
+  } else {
+    const body = req.body || {};
+    let incoming = [];
+    if (Array.isArray(body.images)) {
+      incoming = body.images;
+    } else if (Array.isArray(body.urls)) {
+      incoming = body.urls.map(url => ({ url }));
+    } else if (typeof body.url === 'string' && body.url.trim()) {
+      incoming = [{ url: body.url, is_cover: Boolean(body.is_cover), name: body.name || '' }];
+    } else {
+      return fail(res, 'Vui lòng tải file ảnh hoặc gửi URL ảnh hợp lệ.', 400);
+    }
+    merged = body.replace === true ? incoming : [...existingImages, ...incoming];
+  }
+
+  const normalized = normalizeImageUrls(merged, {
+    maxCount: MAX_IMAGES_PER_LISTING,
+    ownerUserId: req.user.id
+  });
+  if (!normalized.ok) {
+    return fail(res, normalized.error, 400);
+  }
+
+  const { data: updated, error: updateError } = await db
+    .from('listings')
+    .update({ images: normalized.images })
+    .eq('id', listing.id)
+    .select(LISTING_SELECT)
+    .single();
+
+  if (updateError) {
+    console.error('POST /api/listings/:id/images error:', updateError);
+    return fail(res, 'Không thể lưu danh sách URL ảnh.');
+  }
+
+  const [formatted] = formatListingsResponse([updated], {
+    viewerId: req.user.id,
+    includeContactPhone: true
+  });
+
+  return res.status(201).json({ item: formatted, images: formatted.images });
+});
+
+app.delete('/api/listings/:id/images/:imageId', auth, async (req, res) => {
+  const { id, imageId } = req.params;
+  if (!isValidUuid(id)) return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+
+  const { data: listing, error } = await db
+    .from('listings')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (error) return fail(res, 'Không thể tải tin đăng.');
+  if (!listing) return fail(res, 'Không tìm thấy tin đăng.', 404);
+  if (!isOwnerOf(listing, req.user.id)) {
+    return fail(res, 'Bạn không có quyền xóa ảnh của tin đăng này.', 403);
+  }
+
+  const existingImages = Array.isArray(listing.images) ? listing.images : [];
+  const target = existingImages.find(img => img.id === imageId);
+  if (!target) {
+    return fail(res, 'Không tìm thấy hình ảnh.', 404);
+  }
+
+  const remaining = existingImages.filter(img => img.id !== imageId);
+  if (remaining.length > 0 && !remaining.some(img => img.is_cover)) {
+    remaining[0].is_cover = true;
+  }
+
+  const { data: updated, error: updateError } = await db
+    .from('listings')
+    .update({ images: remaining })
+    .eq('id', listing.id)
+    .select(LISTING_SELECT)
+    .single();
+
+  if (updateError) return fail(res, 'Không thể cập nhật danh sách ảnh.');
+
+  if (target.public_id && isOwnedCloudinaryPublicId(target.public_id, req.user.id)) {
+    deleteFromCloudinary(target.public_id).catch(() => {});
+  }
+
+  const [formatted] = formatListingsResponse([updated], {
+    viewerId: req.user.id,
+    includeContactPhone: true
+  });
+
+  return res.json({ item: formatted, images: formatted.images });
+});
+
+app.patch('/api/listings/:id/images/:imageId/cover', auth, async (req, res) => {
+  const { id, imageId } = req.params;
+  if (!isValidUuid(id)) return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+
+  const { data: listing, error } = await db
+    .from('listings')
+    .select('*')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (error) return fail(res, 'Không thể tải tin đăng.');
+  if (!listing) return fail(res, 'Không tìm thấy tin đăng.', 404);
+  if (!isOwnerOf(listing, req.user.id)) {
+    return fail(res, 'Bạn không có quyền chỉnh sửa tin đăng này.', 403);
+  }
+
+  const existingImages = Array.isArray(listing.images) ? listing.images : [];
+  if (!existingImages.some(img => img.id === imageId)) {
+    return fail(res, 'Không tìm thấy hình ảnh.', 404);
+  }
+
+  const updatedImages = existingImages.map(img => ({
+    ...img,
+    is_cover: img.id === imageId
+  }));
+
+  const { data: updated, error: updateError } = await db
+    .from('listings')
+    .update({ images: updatedImages })
+    .eq('id', listing.id)
+    .select(LISTING_SELECT)
+    .single();
+
+  if (updateError) return fail(res, 'Không thể cập nhật ảnh đại diện.');
+
+  const [formatted] = formatListingsResponse([updated], {
+    viewerId: req.user.id,
+    includeContactPhone: true
+  });
+
+  return res.json({ item: formatted, images: formatted.images });
+});
+
+// ==================== FAVORITES ====================
+app.get('/api/favorites', auth, async (req, res) => {
+  const { data, error } = await db
+    .from('favorites')
+    .select('listing_id')
+    .eq('user_id', req.user.id);
+  if (error) return fail(res, 'Không thể tải danh sách yêu thích.');
+  return res.json({ listing_ids: (data || []).map(row => row.listing_id) });
+});
+
+app.post('/api/favorites/:listingId', auth, async (req, res) => {
+  const { listingId } = req.params;
+  if (!isValidUuid(listingId)) return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+
+  const { data: listing } = await db
+    .from('listings')
+    .select('id,status')
+    .eq('id', listingId)
+    .maybeSingle();
+  if (!listing || listing.status !== 'ACTIVE') {
+    return fail(res, 'Tin đăng không khả dụng.', 404);
+  }
+
+  const { error } = await db
+    .from('favorites')
+    .upsert(
+      { user_id: req.user.id, listing_id: listingId },
+      { onConflict: 'user_id,listing_id' }
+    );
+  if (error) return fail(res, 'Không thể lưu tin yêu thích.');
+  return res.status(201).json({ ok: true });
+});
+
+app.delete('/api/favorites/:listingId', auth, async (req, res) => {
+  const { listingId } = req.params;
+  if (!isValidUuid(listingId)) return fail(res, 'Mã tin đăng không hợp lệ.', 400);
+  const { error } = await db
+    .from('favorites')
+    .delete()
+    .eq('user_id', req.user.id)
+    .eq('listing_id', listingId);
+  if (error) return fail(res, 'Không thể bỏ lưu tin yêu thích.');
+  return res.json({ ok: true });
+});
+
+// ==================== PROFILE ====================
+app.get('/api/profile/me', auth, async (req, res) => {
+  const [{ data: user, error: userError }, { data: profile, error: profileError }] =
+    await Promise.all([
+      db
+        .from('users')
+        .select('name,email,email_verified,email_verified_at')
+        .eq('id', req.user.id)
+        .single(),
+      db.from('profiles').select('*').eq('user_id', req.user.id).maybeSingle()
+    ]);
+  if (userError || profileError) return fail(res, 'Không thể tải hồ sơ.');
+  return res.json({
+    profile: {
+      ...(profile || {}),
+      name: user.name,
+      email: user.email,
+      email_verified: Boolean(user.email_verified),
+      email_verified_at: user.email_verified_at || null
+    }
+  });
+});
+
+app.put('/api/profile/me', auth, async (req, res) => {
+  // Never allow client to modify email_verified / email_verified_at directly.
+  const { name, phone, gender, occupation, bio, habits } = req.body || {};
+  if (name?.trim()) {
+    const { error } = await db
+      .from('users')
+      .update({ name: name.trim() })
+      .eq('id', req.user.id);
+    if (error) return fail(res, 'Không thể cập nhật tên.');
+  }
+  const { error } = await db.from('profiles').upsert(
+    {
+      user_id: req.user.id,
+      phone: phone || '',
+      gender: gender || '',
+      occupation: occupation || '',
+      bio: bio || '',
+      habits: habits || ''
+    },
+    { onConflict: 'user_id' }
+  );
+  if (error) return fail(res, 'Không thể lưu hồ sơ.');
+  return res.json({ ok: true });
+});
+
+// ==================== CONVERSATIONS & REAL-TIME MESSAGES ====================
+app.get('/api/conversations', auth, async (req, res) => {
+  try {
+    const conversations = await listConversations(db, req.user.id, {
+      isOnlineFn: socketCtx.isOnline
+    });
+    return res.json({ conversations });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải danh sách hội thoại.', err.status || 500);
+  }
+});
+
+app.post('/api/conversations', auth, async (req, res) => {
+  const partnerId = req.body?.partner_id || req.body?.receiver_id;
+  try {
+    // Allow accessing existing conversations; require phone verification to START a new one.
+    if (isValidUuid(partnerId) && partnerId !== req.user.id) {
+      const [userA, userB] =
+        req.user.id < partnerId ? [req.user.id, partnerId] : [partnerId, req.user.id];
+      const { data: existingConv } = await db
+        .from('conversations')
+        .select('id')
+        .eq('user_a_id', userA)
+        .eq('user_b_id', userB)
+        .maybeSingle();
+
+      if (!existingConv) {
+        const gate = await requireVerifiedEmail(req.user.id, 'bắt đầu cuộc trò chuyện mới');
+        if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
+      }
+    }
+
+    const { conversation, partner } = await getOrCreateConversation(db, req.user.id, partnerId);
+    const list = await listConversations(db, req.user.id, { isOnlineFn: socketCtx.isOnline });
+    const summary = list.find(c => c.id === conversation.id) || {
+      id: conversation.id,
+      partner_id: partner.id,
+      partner_name: partner.name,
+      last_message: conversation.last_message_body || '',
+      last_sender_id: conversation.last_message_sender_id || null,
+      last_at: conversation.last_message_at || conversation.created_at,
+      unread_count: 0,
+      online: socketCtx.isOnline(partner.id)
+    };
+    return res.status(200).json({ conversation: summary });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tạo cuộc trò chuyện.', err.status || 500);
+  }
+});
+
+app.get('/api/conversations/:conversationId/messages', auth, async (req, res) => {
+  try {
+    const result = await getConversationMessages(db, req.params.conversationId, req.user.id, {
+      before: req.query.before || '',
+      limit: req.query.limit || 30
+    });
+    return res.json({
+      messages: result.messages,
+      has_more: result.hasMore,
+      next_before: result.nextBefore
+    });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể tải lịch sử tin nhắn.', err.status || 500);
+  }
+});
+
+app.post('/api/conversations/:conversationId/read', auth, async (req, res) => {
+  try {
+    const result = await markMessagesRead(db, {
+      conversationId: req.params.conversationId,
+      readerId: req.user.id
+    });
+    if (result.messageIds.length > 0 && result.senderId) {
+      socketCtx.io.to(`user:${result.senderId}`).emit('message:read', {
+        conversation_id: result.conversationId,
+        reader_id: req.user.id,
+        message_ids: result.messageIds,
+        read_at: result.readAt
+      });
+    }
+    socketCtx.io.to(`user:${req.user.id}`).emit('conversation:read', {
+      conversation_id: result.conversationId,
+      reader_id: req.user.id,
+      read_at: result.readAt
+    });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể đánh dấu đã xem.', err.status || 500);
+  }
+});
+
+// Legacy-compatible REST message endpoints (backed by the same chatService + Socket.IO)
+app.get('/api/messages', auth, async (req, res) => {
+  try {
+    const conversations = await listConversations(db, req.user.id, {
+      isOnlineFn: socketCtx.isOnline
+    });
+    return res.json({ conversations });
+  } catch {
+    const { data, error } = await db
+      .from('messages')
+      .select('id,sender_id,receiver_id,body,created_at')
+      .or(`sender_id.eq.${req.user.id},receiver_id.eq.${req.user.id}`)
+      .order('created_at', { ascending: false })
+      .limit(200);
+    if (error) return fail(res, 'Không thể tải danh sách hội thoại.');
+
+    const threads = new Map();
+    for (const msg of data || []) {
+      const partnerId = msg.sender_id === req.user.id ? msg.receiver_id : msg.sender_id;
+      if (!threads.has(partnerId)) {
+        threads.set(partnerId, {
+          partner_id: partnerId,
+          last_message: msg.body,
+          last_sender_id: msg.sender_id,
+          last_at: msg.created_at,
+          unread_count: 0,
+          online: socketCtx.isOnline(partnerId)
+        });
+      }
+    }
+    const partnerIds = [...threads.keys()];
+    let usersById = new Map();
+    if (partnerIds.length > 0) {
+      const { data: users } = await db.from('users').select('id,name').in('id', partnerIds);
+      usersById = new Map((users || []).map(u => [u.id, u.name]));
+    }
+    return res.json({
+      conversations: [...threads.values()].map(t => ({
+        ...t,
+        partner_name: usersById.get(t.partner_id) || 'Thành viên RoomMate'
+      }))
+    });
+  }
+});
+
+app.get('/api/messages/:userId', auth, async (req, res) => {
+  const other = req.params.userId;
+  if (!isValidUuid(other)) return fail(res, 'Mã người dùng không hợp lệ.', 400);
+
+  const { data, error } = await db
+    .from('messages')
+    .select('*')
+    .or(
+      `and(sender_id.eq.${req.user.id},receiver_id.eq.${other}),and(sender_id.eq.${other},receiver_id.eq.${req.user.id})`
+    )
+    .order('created_at', { ascending: true });
+  if (error) return fail(res, 'Không thể tải tin nhắn.');
+  return res.json({ messages: data || [] });
+});
+
+app.post('/api/messages', auth, async (req, res) => {
+  const { conversation_id, receiver_id, body, client_temp_id } = req.body || {};
+  try {
+    // Require verified phone only when starting a brand-new conversation via receiver_id
+    if (!conversation_id && isValidUuid(receiver_id) && receiver_id !== req.user.id) {
+      const [userA, userB] =
+        req.user.id < receiver_id ? [req.user.id, receiver_id] : [receiver_id, req.user.id];
+      const { data: existingConv } = await db
+        .from('conversations')
+        .select('id')
+        .eq('user_a_id', userA)
+        .eq('user_b_id', userB)
+        .maybeSingle();
+      if (!existingConv) {
+        const gate = await requireVerifiedEmail(req.user.id, 'bắt đầu cuộc trò chuyện mới');
+        if (!gate.ok) return fail(res, gate.error, gate.status, { code: gate.code });
+      }
+    }
+
+    const result = await persistMessage(db, {
+      senderId: req.user.id,
+      conversationId: conversation_id || null,
+      receiverId: receiver_id || null,
+      body,
+      clientTempId: client_temp_id || null
+    });
+
+    let { message } = result;
+    const { conversation, receiverId: targetReceiverId, duplicate } = result;
+
+    if (!duplicate) {
+      if (socketCtx.isOnline(targetReceiverId)) {
+        const delivered = await markMessagesDelivered(db, {
+          conversationId: conversation.id,
+          receiverId: targetReceiverId,
+          messageIds: [message.id]
+        });
+        if (delivered.length > 0) {
+          message = { ...message, status: 'DELIVERED', delivered_at: delivered[0].delivered_at };
+        }
+      }
+      socketCtx.io.to(`user:${targetReceiverId}`).emit('message:new', {
+        message,
+        conversation_id: conversation.id
+      });
+      socketCtx.io.to(`user:${req.user.id}`).emit('message:sent', {
+        message,
+        conversation_id: conversation.id,
+        client_temp_id: client_temp_id || null
+      });
+    }
+
+    return res.status(duplicate ? 200 : 201).json({
+      message,
+      conversation_id: conversation.id,
+      duplicate
+    });
+  } catch (err) {
+    return fail(res, err.message || 'Không thể gửi tin nhắn.', err.status || 500);
+  }
+});
+
+// ==================== UNREAD COUNT & E2EE CRYPTO KEYS (from main) ====================
+app.get('/api/unread-count', auth, async (req, res) => {
+  const { count, error } = await db
+    .from('messages')
+    .select('id', { count: 'exact', head: true })
+    .eq('receiver_id', req.user.id)
+    .neq('status', 'READ');
+  if (error) return fail(res, 'Không thể tải số tin nhắn chưa đọc.');
+  return res.json({ count: count || 0 });
 });
 
 // E2EE: máy chủ chỉ lưu khóa công khai và bản khóa riêng đã được mã hóa bằng Recovery Key.
-app.get('/api/crypto/keys/me',auth,async(req,res)=>{
- const {data,error}=await db.from('user_crypto_keys').select('*').eq('user_id',req.user.id).maybeSingle();
- if(error)return fail(res,'Không thể tải thông tin khóa mã hóa.');
- res.json({keys:data||null});
-});
-app.get('/api/crypto/keys/:userId',auth,async(req,res)=>{
- const {data,error}=await db.from('user_crypto_keys').select('user_id,box_public_key,sign_public_key,key_version').eq('user_id',req.params.userId).maybeSingle();
- if(error)return fail(res,'Không thể tải khóa công khai.');
- if(!data)return fail(res,'Người dùng chưa thiết lập mã hóa đầu cuối.',404);
- res.json({keys:data});
-});
-app.post('/api/crypto/keys',auth,async(req,res)=>{
- const b=req.body||{};
- const fields=['box_public_key','sign_public_key','encrypted_private_bundle','recovery_salt','recovery_nonce'];
- if(fields.some(k=>typeof b[k]!=='string'||!b[k].length)||b.key_version!==1)return fail(res,'Thông tin khóa mã hóa không hợp lệ.',400);
- const {data:existing,error:lookupError}=await db.from('user_crypto_keys').select('user_id').eq('user_id',req.user.id).maybeSingle();
- if(lookupError)return fail(res,'Không thể kiểm tra khóa mã hóa.');
- if(existing)return fail(res,'Tài khoản đã có bộ khóa mã hóa. Không thể ghi đè khóa hiện tại.',409);
- const {error}=await db.from('user_crypto_keys').insert({user_id:req.user.id,...Object.fromEntries(fields.map(k=>[k,b[k]])),key_version:1});
- if(error)return fail(res,'Không thể lưu khóa mã hóa.');
- res.status(201).json({ok:true});
+app.get('/api/crypto/keys/me', auth, async (req, res) => {
+  const { data, error } = await db
+    .from('user_crypto_keys')
+    .select('*')
+    .eq('user_id', req.user.id)
+    .maybeSingle();
+  if (error) return fail(res, 'Không thể tải thông tin khóa mã hóa.');
+  return res.json({ keys: data || null });
 });
 
-app.get('/api/conversations',auth,async(req,res)=>{
- const currentUserId=req.user.id;
- const {data:rows,error}=await db.from('messages')
-  .select('id,sender_id,receiver_id,body,is_e2ee,created_at')
-  .or(`sender_id.eq.${currentUserId},receiver_id.eq.${currentUserId}`)
-  .order('created_at',{ascending:false});
- if(error)return fail(res,'Không thể tải hộp thư đến.');
- const latestByUser=new Map();
- for(const m of (rows||[])){
-  const otherId=m.sender_id===currentUserId?m.receiver_id:m.sender_id;
-  if(!latestByUser.has(otherId))latestByUser.set(otherId,m);
- }
- const otherIds=[...latestByUser.keys()];
- if(!otherIds.length)return res.json({conversations:[]});
- const [{data:people,error:peopleError},{data:unreadRows,error:unreadError}]=await Promise.all([
-  db.from('users').select('id,name').in('id',otherIds),
-  db.from('messages').select('sender_id').eq('receiver_id',currentUserId).eq('is_read',false).in('sender_id',otherIds)
- ]);
- if(peopleError)return fail(res,'Không thể tải thông tin người trò chuyện.');
- if(unreadError)return fail(res,'Không thể tải số tin nhắn chưa đọc.');
- const nameById=new Map((people||[]).map(p=>[p.id,p.name]));
- const unreadByUser=new Map();
- for(const m of (unreadRows||[]))unreadByUser.set(m.sender_id,(unreadByUser.get(m.sender_id)||0)+1);
- const conversations=otherIds.map(otherId=>{
-  const m=latestByUser.get(otherId);
-  return {other_user_id:otherId,other_name:nameById.get(otherId)||'Thành viên RoomMate',last_message:m.is_e2ee?'🔒 Tin nhắn được mã hóa':m.body,last_sender_id:m.sender_id,updated_at:m.created_at,unread_count:unreadByUser.get(otherId)||0};
- }).sort((a,b)=>new Date(b.updated_at)-new Date(a.updated_at));
- res.json({conversations});
+app.get('/api/crypto/keys/:userId', auth, async (req, res) => {
+  if (!isValidUuid(req.params.userId)) {
+    return fail(res, 'Mã người dùng không hợp lệ.', 400);
+  }
+  const { data, error } = await db
+    .from('user_crypto_keys')
+    .select('user_id,box_public_key,sign_public_key,key_version')
+    .eq('user_id', req.params.userId)
+    .maybeSingle();
+  if (error) return fail(res, 'Không thể tải khóa công khai.');
+  if (!data) return fail(res, 'Người dùng chưa thiết lập mã hóa đầu cuối.', 404);
+  return res.json({ keys: data });
 });
-app.get('/api/unread-count',auth,async(req,res)=>{
- const {count,error}=await db.from('messages').select('id',{count:'exact',head:true}).eq('receiver_id',req.user.id).eq('is_read',false);
- if(error)return fail(res,'Không thể tải số tin nhắn chưa đọc.');
- res.json({count:count||0});
+
+app.post('/api/crypto/keys', auth, async (req, res) => {
+  const b = req.body || {};
+  const fields = [
+    'box_public_key',
+    'sign_public_key',
+    'encrypted_private_bundle',
+    'recovery_salt',
+    'recovery_nonce'
+  ];
+  if (fields.some(k => typeof b[k] !== 'string' || !b[k].length) || b.key_version !== 1) {
+    return fail(res, 'Thông tin khóa mã hóa không hợp lệ.', 400);
+  }
+  const { data: existing, error: lookupError } = await db
+    .from('user_crypto_keys')
+    .select('user_id')
+    .eq('user_id', req.user.id)
+    .maybeSingle();
+  if (lookupError) return fail(res, 'Không thể kiểm tra khóa mã hóa.');
+  if (existing) {
+    return fail(res, 'Tài khoản đã có bộ khóa mã hóa. Không thể ghi đè khóa hiện tại.', 409);
+  }
+  const { error } = await db
+    .from('user_crypto_keys')
+    .insert({
+      user_id: req.user.id,
+      ...Object.fromEntries(fields.map(k => [k, b[k]])),
+      key_version: 1
+    });
+  if (error) return fail(res, 'Không thể lưu khóa mã hóa.');
+  return res.status(201).json({ ok: true });
 });
-app.get('/api/messages/:userId',auth,async(req,res)=>{
- const other=req.params.userId;
- const [readResult,messageResult]=await Promise.all([
-  db.from('messages').update({is_read:true}).eq('sender_id',other).eq('receiver_id',req.user.id).eq('is_read',false),
-  db.from('messages').select('*').or(`and(sender_id.eq.${req.user.id},receiver_id.eq.${other}),and(sender_id.eq.${other},receiver_id.eq.${req.user.id})`).order('created_at',{ascending:true})
- ]);
- if(readResult.error)return fail(res,'Không thể cập nhật trạng thái đã đọc.');
- if(messageResult.error)return fail(res,'Không thể tải tin nhắn.');
- res.json({messages:messageResult.data||[]});
+
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled API error:', err);
+  if (err?.type === 'entity.parse.failed') {
+    return fail(res, 'Dữ liệu JSON không hợp lệ.', 400);
+  }
+  return fail(res, 'Đã xảy ra lỗi máy chủ.', 500);
 });
-app.post('/api/messages',auth,async(req,res)=>{
- const {receiver_id,body,is_e2ee}=req.body||{};
- if(!receiver_id||typeof body!=='string'||!body.trim()||body.length>20000||is_e2ee!==true)return fail(res,'Tin nhắn phải được mã hóa đầu cuối trước khi gửi.',400);
- if(receiver_id===req.user.id)return fail(res,'Bạn không thể nhắn tin cho chính mình.',400);
- // Bản ghi khóa E2EE xác nhận người nhận tồn tại và đã bật mã hóa.
- const {data:receiverKeys,error:keyError}=await db.from('user_crypto_keys').select('user_id').eq('user_id',receiver_id).maybeSingle();
- if(keyError)return fail(res,'Không thể kiểm tra khóa người nhận.');
- if(!receiverKeys)return fail(res,'Người nhận chưa thiết lập mã hóa đầu cuối.',409);
- const {data:message,error}=await db.from('messages').insert({sender_id:req.user.id,receiver_id,body:body.trim(),is_e2ee:true}).select().single();
- if(error)return fail(res,'Không thể gửi tin nhắn.');
- io.to(`user:${receiver_id}`).emit('new_message',{message});
- res.status(201).json({message});
-});
-app.use((err,req,res,next)=>{console.error(err);res.status(500).json({error:'Đã xảy ra lỗi máy chủ.'});});
-httpServer.listen(PORT,()=>console.log(`RoomMate API running at http://localhost:${PORT}`));
+
+server.listen(PORT, () => console.log(`RoomMate API & Socket.IO running at http://localhost:${PORT}`));
